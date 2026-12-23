@@ -145,7 +145,7 @@ try {
           const scan = await workload(scanPdf);
           const vector = await workload(vectorPdf);
           for (const document of [pdf, synthetic, unbatched, scanPdf, vectorPdf]) document.destroy();
-          return { load, first, repeated, next, textCalls, textRender, syntheticCalls,
+          return { load, first, firstPageReady: load + first, repeated, next, textCalls, textRender, syntheticCalls,
             unbatchedRender, hash, textHash, unbatchedHash, publicFrame,
             scan: scan.render, scanFrame: scan.frame, vector: vector.render, vectorFrame: vector.frame };
         }, { modulePath, limits }));
@@ -155,7 +155,7 @@ try {
     }
     const median = (key) => samples.map((item) => item[key]).sort((a, b) => a - b)[Math.floor(runs / 2)].toFixed(1);
     const p95 = (key) => samples.map((item) => item[key]).sort((a, b) => a - b)[Math.ceil(runs * 0.95) - 1].toFixed(1);
-    console.log(`${name} (${runs} runs): load ${median("load")} ms, page 1 ${median("first")} ms, repeat ${median("repeated")} ms, page 2 ${median("next")} ms, page 1 text calls ${median("textCalls")}, compatible text ${median("textRender")} ms / ${median("syntheticCalls")} calls, unbatched ${median("unbatchedRender")} ms, hashes ${[...new Set(samples.map((sample) => `${sample.hash}/${sample.textHash}/${sample.unbatchedHash}`))].join(",")}`);
+    console.log(`${name} (${runs} runs): load ${median("load")} ms, page 1 ${median("first")} ms, load + page 1 ${median("firstPageReady")} ms, repeat ${median("repeated")} ms, page 2 ${median("next")} ms, page 1 text calls ${median("textCalls")}, compatible text ${median("textRender")} ms / ${median("syntheticCalls")} calls, unbatched ${median("unbatchedRender")} ms, hashes ${[...new Set(samples.map((sample) => `${sample.hash}/${sample.textHash}/${sample.unbatchedHash}`))].join(",")}`);
     console.log(`  render median / frame p95: public warm ${median("repeated")} / ${p95("publicFrame")} ms, scan first ${median("scan")} / ${p95("scanFrame")} ms, vector first ${median("vector")} / ${p95("vectorFrame")} ms`);
   }
 } finally {

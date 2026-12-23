@@ -101,6 +101,40 @@ try {
     assert.deepEqual(result.unsupported, {});
   });
 
+  await run("evicts decoded streams without imposing a lifetime decode quota", async () => {
+    const stream = (text) => {
+      const bytes = deflateSync(Buffer.from(text)).toString("latin1");
+      return `<< /Filter /FlateDecode /Length ${bytes.length} >>\nstream\n${bytes}\nendstream`;
+    };
+    const pdf = buildPdf([
+      [1, "<< /Type /Catalog /Pages 2 0 R >>"],
+      [2, "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>"],
+      [3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] /Contents 5 0 R >>"],
+      [4, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] /Contents 6 0 R >>"],
+      [5, stream("1 0 0 rg 0 0 20 20 re f")],
+      [6, stream("0 0 1 rg 0 0 20 20 re f")],
+    ]);
+    const colors = await page.evaluate(async (base64) => {
+      const { loadPdfCrumb } = await import("/src/pdf-lite/index.js");
+      const doc = await loadPdfCrumb(`data:application/pdf;base64,${base64}`, {
+        limits: { maxDecodedDocumentBytes: 32, maxCachedContentBytes: 1 },
+      });
+      const canvas = new OffscreenCanvas(20, 20);
+      try {
+        const colors = [];
+        for (const index of [0, 1, 0]) {
+          await doc.renderPage(index, canvas);
+          colors.push([...canvas.getContext("2d").getImageData(10, 10, 1, 1).data]);
+        }
+        return colors;
+      } finally {
+        doc.destroy();
+      }
+    }, b64(pdf));
+    assert.deepEqual(colors, [[255, 0, 0, 255], [0, 0, 255, 255], [255, 0, 0, 255]]);
+    await assertRejects(render(pdf, { limits: { maxDecodedWorkBytes: 8 } }), /Decoded Flate stream size/);
+  });
+
   await run("rejects pages above the content operator budget", async () => {
     await assertRejects(render(contentPdf("q\n".repeat(20)), { limits: { maxContentOperators: 5 } }), /content operators/);
   });

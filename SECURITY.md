@@ -24,6 +24,8 @@ const pdf = await loadPdfCrumb(url, {
 
 Pass an `AbortSignal` to cancel loading, or pass `signal` to `renderPage` to cancel a single render. `destroy()` cancels the document and releases its installed fonts and cached bitmaps. Inspect `renderPage`'s `incomplete` flag and `unsupportedOperators` in production as well as development; unsupported or skipped content is not a guarantee of faithful rendering. Pass `{ repair: false }` if malformed or missing cross-references should be rejected rather than scanned and repaired.
 
+Decoded streams use an evicting residency limit (`maxDecodedDocumentBytes`) plus a separate expansion budget (`maxDecodedWorkBytes`) for loading and each render. Color calculator and Type 1 glyph programs are interpreted with operation and nesting limits; they are not executed as PostScript or JavaScript.
+
 ## Recommended Deployment
 
 For untrusted third-party PDFs, load the viewer ESM in a dedicated module Worker and render to an `OffscreenCanvas`. The host can terminate the Worker at an application deadline, and parsing does not block the UI thread. A Worker is not a security sandbox: consider a separate origin for untrusted documents, apply a restrictive Content Security Policy, and keep the browser updated. The in-process limits still apply.

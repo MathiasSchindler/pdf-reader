@@ -211,6 +211,11 @@ async function renderSelectedDocument() {
     auditOutput.textContent = formatObject(summary);
     const pageIndexes = parsePageRange(pageRangeInput.value, pdf.pages.length);
     const pageSelection = formatPageSelection(pageIndexes, pdf.pages.length);
+    if (viewMode === "lite" && pageIndexes.length > 12 && typeof IntersectionObserver !== "undefined") {
+      showVisiblePages(pdf, pageIndexes, { scale, fontMode, signal: controller.signal });
+      setStatus(`Parsed ${documentLabel(selectedDocument)}: ${summary.pages} pages. Rendering ${pageSelection} as you scroll.`);
+      return;
+    }
     activePdfjsEntry = viewMode === "lite" ? null : await acquirePdfJsDocument(selectedDocument.pdfUrl);
     const pdfjsDocument = activePdfjsEntry?.document || null;
     if (token !== renderToken) {
@@ -253,6 +258,92 @@ async function renderSelectedDocument() {
   } finally {
     if (activePdfjsEntry) {
       releasePdfJsDocument(activePdfjsEntry);
+    }
+  }
+}
+
+function showVisiblePages(pdf, pageIndexes, { scale, fontMode, signal }) {
+  const states = new Map(), queue = new Set(), inspected = new Set(), operators = new Map();
+  const sizer = document.createDocumentFragment();
+  let running = false, active = null;
+  for (const index of pageIndexes) {
+    const page = pdf.pages[index], box = page.cropBox || page.mediaBox;
+    const rotated = page.rotate === 90 || page.rotate === 270;
+    const dimension = (a, b) => Math.round(Math.max(1, Math.min(16384, Math.abs(box[a] - box[b]) * page.userUnit * scale)));
+    const frame = document.createElement("article");
+    frame.className = "page-frame";
+    const label = document.createElement("div");
+    label.className = "page-label";
+    label.textContent = `Page ${index + 1}`;
+    const placeholder = document.createElement("div");
+    placeholder.className = "page-placeholder";
+    placeholder.style.width = `${dimension(rotated ? 1 : 0, rotated ? 3 : 2)}px`;
+    placeholder.style.height = `${dimension(rotated ? 0 : 1, rotated ? 2 : 3)}px`;
+    frame.append(label, placeholder);
+    states.set(frame, { index, placeholder, label, visible: false, canvas: null, failed: false });
+    sizer.append(frame);
+  }
+  pageStack.append(sizer);
+  const observer = new IntersectionObserver((entries) => {
+    for (const { target, isIntersecting } of entries) {
+      const state = states.get(target);
+      state.visible = isIntersecting;
+      if (isIntersecting) {
+        if (!state.canvas && !state.failed && active?.state !== state) queue.add(state);
+      } else {
+        queue.delete(state);
+        if (active?.state === state) active.controller.abort();
+        if (state.canvas) {
+          state.canvas.remove();
+          state.canvas.width = state.canvas.height = 0;
+          state.canvas = null;
+        }
+      }
+    }
+    drain();
+  }, { rootMargin: "600px 0px" });
+  for (const frame of states.keys()) observer.observe(frame);
+  signal.addEventListener("abort", () => {
+    observer.disconnect();
+    queue.clear();
+    for (const state of states.values()) if (state.canvas) state.canvas.width = state.canvas.height = 0;
+  }, { once: true });
+
+  async function drain() {
+    if (running) return;
+    running = true;
+    try {
+      while (queue.size && !signal.aborted) {
+        const state = queue.values().next().value;
+        queue.delete(state);
+        const controller = new AbortController();
+        const renderSignal = AbortSignal.any([signal, controller.signal]);
+        active = { state, controller };
+        const canvas = document.createElement("canvas");
+        try {
+          const result = await pdf.renderPage(state.index, canvas, { scale, fontMode, signal: renderSignal });
+          if (!renderSignal.aborted && state.visible) {
+            state.canvas = canvas;
+            state.placeholder.append(canvas);
+            if (!inspected.has(state.index)) {
+              inspected.add(state.index);
+              for (const [operator, count] of result.unsupportedOperators) operators.set(operator, (operators.get(operator) || 0) + count);
+              operatorOutput.textContent = formatUnsupported(operators);
+            }
+          }
+        } catch (error) {
+          if (!renderSignal.aborted) {
+            state.failed = true;
+            state.label.textContent = `Page ${state.index + 1}: ${error.message}`;
+          }
+        } finally {
+          if (state.canvas !== canvas) canvas.width = canvas.height = 0;
+          if (state.visible && controller.signal.aborted && !signal.aborted) queue.add(state);
+          active = null;
+        }
+      }
+    } finally {
+      running = false;
     }
   }
 }

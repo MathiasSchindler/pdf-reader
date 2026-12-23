@@ -88,6 +88,101 @@ try {
   await page.waitForFunction(() => typeof window.renderPdf === "function");
 
   const tests = [
+    ["decodes wrapped JPEG filters and applies PDF component Decode values", async () => {
+      const jpeg = Buffer.from(await page.evaluate(() => {
+        const canvas = new OffscreenCanvas(2, 1), context = canvas.getContext("2d");
+        context.fillStyle = "red";
+        context.fillRect(0, 0, 2, 1);
+        return canvas.convertToBlob({ type: "image/jpeg" }).then(async (blob) => [...new Uint8Array(await blob.arrayBuffer())]);
+      }));
+      const pdf = graphicsPdf("q 100 0 0 100 0 0 cm /Im Do Q", "/XObject << /Im 5 0 R >>", [
+        [5, pdfStream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter [/FlateDecode /DCTDecode] /Decode [1 0 1 0 1 0]",
+          deflateSync(jpeg).toString("latin1"))],
+      ]);
+      const result = await probe(page, pdf, [[40, 40]]);
+      assert.deepEqual(result.unsupported, []);
+      assert.ok(result.pixels[0][0] < 5 && result.pixels[0][1] > 250 && result.pixels[0][2] > 250, JSON.stringify(result));
+    }],
+    ["resamples a packed soft mask and removes its matte before compositing", async () => {
+      const pdf = graphicsPdf("0 0 1 rg 0 0 100 100 re f q 100 0 0 100 0 0 cm /Im Do Q", "/XObject << /Im 5 0 R >>", [
+        [5, pdfStream("/Type /XObject /Subtype /Image /Width 4 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB /SMask 6 0 R",
+          Buffer.from([255, 170, 170, 255, 170, 170, 255, 85, 85, 255, 85, 85]).toString("latin1"))],
+        [6, pdfStream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 2 /ColorSpace /DeviceGray /Matte [1 1 1]",
+          "\x60")],
+      ]);
+      const result = await probe(page, pdf, [[10, 50], [90, 50]]);
+      assert.deepEqual(result.unsupported, []);
+      assert.deepEqual(result.pixels, [[85, 0, 170, 255], [170, 0, 85, 255]]);
+    }],
+    ["paints TrueType glyph IDs without ToUnicode and defers unused fonts", async () => {
+      const result = await probe(page, subsetTrueTypePdf(true, true), [[15, 42]], { eagerFonts: false });
+      assert.deepEqual(result.pixels, [[0, 0, 0, 255]]);
+      assert.equal(result.fontsBeforeRender, 0);
+      assert.equal(result.installedFonts, 1);
+    }],
+    ["paints a simple embedded Type 1 CharString without using a browser font", async () => {
+      const header = "%!FontType1-1.0: Demo 1.0\n/FontMatrix [0.001 0 0 0.001 0 0] def\ncurrentfile eexec\n";
+      const glyph = Buffer.from([139, 248, 236, 13, 139, 139, 21, 248, 236, 6, 248, 236, 7, 252, 236, 6, 9, 14]);
+      const plain = Buffer.concat([Buffer.alloc(4), Buffer.from(`/lenIV -1 def\n/CharStrings 1 dict dup begin\n/A ${glyph.length} RD `),
+        glyph, Buffer.from(" ND\nend\n")]);
+      let state = 55665;
+      const section = Uint8Array.from(plain, (value) => {
+        const byte = value ^ (state >>> 8);
+        state = ((byte + state) * 52845 + 22719) & 65535;
+        return byte;
+      });
+      const font = header + Buffer.from(section).toString("latin1");
+      const pdf = graphicsPdf("BT /F1 40 Tf 10 10 Td (A) Tj ET", "/Font << /F1 5 0 R >>", [
+        [5, "<< /Type /Font /Subtype /Type1 /BaseFont /Demo /FirstChar 65 /LastChar 65 /Widths [600] /FontDescriptor 6 0 R >>"],
+        [6, "<< /Type /FontDescriptor /FontName /Demo /FontFile 7 0 R >>"],
+        [7, pdfStream(`/Length1 ${header.length} /Length2 ${section.length} /Length3 0`, font)],
+      ]);
+      const result = await probe(page, pdf, [[15, 75], [45, 75]]);
+      assert.deepEqual(result.pixels, [[0, 0, 0, 255], [255, 255, 255, 255]]);
+      assert.equal(result.installedFonts, 0);
+      assert.deepEqual(result.unsupported, []);
+    }],
+    ["evaluates Separation calculator tints and multidimensional sampled DeviceN tints", async () => {
+      const pdf = graphicsPdf(
+        "/Spot cs 0.75 scn 0 0 50 100 re f /Multi cs 0 1 scn 50 0 50 100 re f",
+        "/ColorSpace << /Spot [/Separation /SpotInk /DeviceRGB 5 0 R] /Multi [/DeviceN [/One /Two] /DeviceRGB 6 0 R] >>", [
+          [5, pdfStream("/FunctionType 4 /Domain [0 1] /Range [0 1 0 1 0 1]", "{ 0 0 }")],
+          [6, pdfStream("/FunctionType 0 /Domain [0 1 0 1] /Range [0 1 0 1 0 1] /Size [2 2] /BitsPerSample 8",
+            "\0\0\0\xff\0\0\0\xff\0\xff\xff\0")],
+        ]
+      );
+      const result = await probe(page, pdf, [[25, 50], [75, 50]]);
+      assert.deepEqual(result.unsupported, []);
+      assert.deepEqual(result.pixels, [[191, 0, 0, 255], [0, 255, 0, 255]]);
+    }],
+    ["applies direct soft masks and composites a small non-isolated group over its backdrop", async () => {
+      const pdf = graphicsPdf(
+        "0 0 1 rg 0 0 100 100 re f q /Mask gs 1 0 0 rg 0 0 100 60 re f Q /GroupAlpha gs /G Do",
+        "/ExtGState << /Mask << /SMask << /S /Alpha /G 5 0 R >> >> /GroupAlpha << /ca 0.5 >> >> /XObject << /G 6 0 R >>", [
+          [5, pdfStream("/Type /XObject /Subtype /Form /BBox [0 0 40 60] /Group << /S /Transparency /I true >>", "0 0 40 60 re f")],
+          [6, pdfStream("/Type /XObject /Subtype /Form /BBox [15 75 35 95] /Group << /S /Transparency /I false >> /Resources << /ExtGState << /Mul << /BM /Multiply >> >> >>",
+            "/Mul gs 1 0 0 rg 15 75 20 20 re f 15 75 20 20 re f")],
+        ]
+      );
+      const result = await probe(page, pdf, [[25, 70], [75, 70], [25, 15], [75, 15]], {
+        limits: { maxTransparencyPixels: 6500 },
+      });
+      assert.deepEqual(result.unsupported, []);
+      assert.deepEqual(result.pixels.slice(0, 2), [[255, 0, 0, 255], [0, 0, 255, 255]]);
+      assert.ok(result.pixels[2][2] >= 126 && result.pixels[2][2] <= 129, JSON.stringify(result));
+      assert.deepEqual(result.pixels[3], [0, 0, 255, 255]);
+    }],
+    ["draws static text widget values with no appearance stream", async () => {
+      const pdf = graphicsPdf("", "", [
+        [5, "<< /Type /Annot /Subtype /Widget /Rect [25 25 75 75] /Parent 6 0 R /MK << /BG [1 1 0] >> >>"],
+        [6, "<< /FT /Tx /V (TEXT) /Q 1 /DA (/F1 14 Tf 0 g) >>"],
+      ], "/Annots [5 0 R]");
+      const points = Array.from({ length: 60 }, (_, index) => [31 + index % 20 * 2, 46 + Math.floor(index / 20) * 3]);
+      const result = await probe(page, pdf, [[28, 29], [10, 10], ...points]);
+      assert.deepEqual(result.unsupported, []);
+      assert.deepEqual(result.pixels.slice(0, 2), [[255, 255, 0, 255], [255, 255, 255, 255]]);
+      assert.ok(result.pixels.slice(2).some(([r, g]) => r < 100 && g < 100));
+    }],
     ["uses the latest trailer and object generations from an incremental cross-reference table", async () => {
       const base = pagePdf("1 0 0 rg 0 0 20 20 re f").toString("latin1");
       const previous = Number(/startxref\n(\d+)/.exec(base)[1]);
@@ -720,6 +815,27 @@ try {
         await dev.close();
       }
     }],
+    ["renders only nearby canvases when the development reader scrolls a long PDF", async () => {
+      const dev = await browser.newPage({ viewport: { width: 1100, height: 700 } });
+      const pdf = pagePdf("0 0 20 20 re f", [0, 0, 640, 800], 18);
+      await dev.route("**/fixtures/pdf-lite-smoke.pdf", (route) =>
+        route.fulfill({ contentType: "application/pdf", body: pdf }));
+      try {
+        await dev.goto(`${origin}/dev/index.html`);
+        await dev.locator("#page-range-input").fill("all");
+        await dev.locator("#page-range-input").press("Enter");
+        const frames = dev.locator("#page-stack .page-frame");
+        await frames.nth(17).waitFor();
+        await frames.first().locator("canvas").waitFor();
+        assert.ok(await dev.locator("#page-stack canvas").count() < 5);
+        await frames.last().scrollIntoViewIfNeeded();
+        await frames.last().locator("canvas").waitFor();
+        await frames.first().locator("canvas").waitFor({ state: "detached" });
+        assert.ok(await dev.locator("#page-stack canvas").count() < 5);
+      } finally {
+        await dev.close();
+      }
+    }],
     ["compares local paths and marks shareable page coordinates", async () => {
       const compare = await browser.newPage();
       let pdfRequests = 0;
@@ -888,10 +1004,13 @@ function probe(page, pdf, points, options = {}) {
     const pdf = await loadPdfCrumb(`data:application/pdf;base64,${base64}`, options);
     const canvas = document.createElement("canvas");
     try {
+      const fontsBeforeRender = pdf.audit().fonts.length;
       const result = await pdf.renderPage(0, canvas, { pixelRatio: 1 });
       const context = canvas.getContext("2d");
       return {
         parseMode: pdf.audit().parseMode,
+        fontsBeforeRender,
+        installedFonts: pdf.audit().fonts.filter((font) => font.embeddedFontLoaded).length,
         size: [canvas.width, canvas.height],
         pixels: points.map(([x, y]) => [...context.getImageData(x, y, 1, 1).data]),
         unsupported: [...result.unsupportedOperators.keys()],
@@ -1008,7 +1127,7 @@ function maskedImagePdf(image, format, invert, invalidMask = false, jpegMask = n
     [3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 40 20] /Resources << /XObject << /Im 5 0 R >> >> /Contents 4 0 R >>"],
     [4, `<< /Length ${content.length} >>\nstream\n${content}\nendstream`],
     [5, `<< /Type /XObject /Subtype /Image /Width 20 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter /${format === "jpeg" ? "DCTDecode" : "FlateDecode"} /SMask 6 0 R /Length ${image.length} >>\nstream\n${image.toString("latin1")}\nendstream`],
-    [6, `<< /Type /XObject /Subtype /Image /Width ${invalidMask ? 19 : 20} /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Filter /${jpegMask ? "DCTDecode" : "FlateDecode"} ${invert ? "/Decode [1 0]" : ""} /Length ${alpha.length} >>\nstream\n${alpha.toString("latin1")}\nendstream`],
+    [6, `<< /Type /XObject /Subtype /Image /Width 20 /Height 1 /BitsPerComponent 8 /ColorSpace /${invalidMask ? "DeviceRGB" : "DeviceGray"} /Filter /${jpegMask ? "DCTDecode" : "FlateDecode"} ${invert ? "/Decode [1 0]" : ""} /Length ${alpha.length} >>\nstream\n${alpha.toString("latin1")}\nendstream`],
   ]);
 }
 
@@ -1082,22 +1201,25 @@ function cidCffPdf(encoding = "Identity-H", charsetFormat = 0, shape = "rectangl
   ]);
 }
 
-function subsetTrueTypePdf(cid) {
+function subsetTrueTypePdf(cid, withGlyphIdsOnly = false) {
   const font = syntheticTrueTypeSubset();
-  const text = `BT /F1 30 Tf 1 0 0 1 10 10 Tm ${cid ? "<0001>" : "(A)"} Tj ET`;
+  const glyphIds = Buffer.alloc(132);
+  glyphIds.writeUInt16BE(1, 130);
+  const text = `BT /F1 30 Tf 1 0 0 1 10 10 Tm ${cid ? withGlyphIdsOnly ? "<0041>" : "<0001>" : "(A)"} Tj ET`;
   const cmap = "/CIDInit /ProcSet findresource begin\nbegincmap\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n1 beginbfchar\n<0001> <0041>\nendbfchar\nendcmap\nend";
   return buildPdf([
     [1, "<< /Type /Catalog /Pages 2 0 R >>"],
     [2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"],
     [3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 80 60] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"],
     [4, cid
-      ? "<< /Type /Font /Subtype /Type0 /BaseFont /SubsetTT /Encoding /Identity-H /DescendantFonts [6 0 R] /ToUnicode 8 0 R >>"
+      ? `<< /Type /Font /Subtype /Type0 /BaseFont /SubsetTT /Encoding /Identity-H /DescendantFonts [6 0 R] ${withGlyphIdsOnly ? "" : "/ToUnicode 8 0 R"} >>`
       : "<< /Type /Font /Subtype /TrueType /BaseFont /SubsetTT /FirstChar 65 /LastChar 65 /Widths [600] /FontDescriptor 7 0 R >>"],
     [5, `<< /Length ${text.length} >>\nstream\n${text}\nendstream`],
-    [6, "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SubsetTT /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 7 0 R /DW 600 /CIDToGIDMap /Identity >>"],
+    [6, `<< /Type /Font /Subtype /CIDFontType2 /BaseFont /SubsetTT /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 7 0 R /DW 600 /W [65 [600]] /CIDToGIDMap ${withGlyphIdsOnly ? "10 0 R" : "/Identity"} >>`],
     [7, "<< /Type /FontDescriptor /FontName /SubsetTT /Flags 4 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 9 0 R >>"],
     [8, `<< /Length ${cmap.length} >>\nstream\n${cmap}\nendstream`],
     [9, `<< /Length ${font.length} >>\nstream\n${font.toString("latin1")}\nendstream`],
+    ...(withGlyphIdsOnly ? [[10, pdfStream("", glyphIds.toString("latin1"))]] : []),
   ]);
 }
 
