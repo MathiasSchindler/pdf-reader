@@ -104,6 +104,23 @@ try {
   await run("rejects pages above the content operator budget", async () => {
     await assertRejects(render(contentPdf("q\n".repeat(20)), { limits: { maxContentOperators: 5 } }), /content operators/);
   });
+
+  await run("counts page and repeated Form painting against one operator budget", async () => {
+    const pdf = buildPdf([
+      [1, "<< /Type /Catalog /Pages 2 0 R >>"],
+      [2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"],
+      [3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] /Resources << /XObject << /F 5 0 R >> >> /Contents 4 0 R >>"],
+      [4, "<< /Length 11 >>\nstream\n/F Do /F Do\nendstream"],
+      [5, "<< /Type /XObject /Subtype /Form /BBox [0 0 20 20] /Length 14 >>\nstream\n0 0 20 20 re f\nendstream"],
+    ]);
+    await render(pdf, { limits: { maxContentOperators: 6 } });
+    await assertRejects(render(pdf, { limits: { maxContentOperators: 5 } }), /content operators/);
+  });
+
+  await run("enforces the same value nesting budget for document and content values", async () => {
+    await load(contentPdf("[[[1]]] pop"), { limits: { maxValueDepth: 3 } });
+    await assertRejects(render(contentPdf("[[[1]]] pop"), { limits: { maxValueDepth: 2 } }), /value nesting/);
+  });
 } finally {
   await browser.close();
   server.close();

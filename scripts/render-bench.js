@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { deflateSync } from "node:zlib";
 import { chromium } from "playwright";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -10,12 +11,21 @@ const runs = Number(process.argv.find((arg) => arg.startsWith("--runs="))?.slice
 if (!Number.isInteger(runs) || runs < 1) {
   throw new Error("--runs must be a positive integer");
 }
+const workloads = new Map([
+  ["/bench-scan.pdf", scanPdf()],
+  ["/bench-vector.pdf", vectorPdf()],
+]);
 const server = createServer(async (req, res) => {
   try {
     const pathname = decodeURIComponent(new URL(req.url, "http://localhost").pathname);
     if (pathname === "/") {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end("<!doctype html><canvas id=\"page\"></canvas>");
+      return;
+    }
+    if (workloads.has(pathname)) {
+      res.writeHead(200, { "content-type": "application/pdf" });
+      res.end(workloads.get(pathname));
       return;
     }
     const filePath = path.resolve(rootDir, `.${pathname}`);
@@ -120,17 +130,78 @@ try {
           await unbatched.renderPage(0, canvas);
           const unbatchedRender = performance.now() - unbatchedStart;
           const unbatchedHash = hashCanvas();
+          const workload = async (pdf, index = 0) => {
+            const start = performance.now();
+            await pdf.renderPage(index, canvas);
+            const render = performance.now() - start;
+            canvas.getContext("2d").getImageData(0, 0, 1, 1);
+            await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            return { render, frame: performance.now() - start };
+          };
+          const publicFrame = (await workload(pdf)).frame;
+          const [scanPdf, vectorPdf] = await Promise.all([
+            loadPdfCrumb("/bench-scan.pdf", { limits }), loadPdfCrumb("/bench-vector.pdf", { limits }),
+          ]);
+          const scan = await workload(scanPdf);
+          const vector = await workload(vectorPdf);
+          for (const document of [pdf, synthetic, unbatched, scanPdf, vectorPdf]) document.destroy();
           return { load, first, repeated, next, textCalls, textRender, syntheticCalls,
-            unbatchedRender, hash, textHash, unbatchedHash };
+            unbatchedRender, hash, textHash, unbatchedHash, publicFrame,
+            scan: scan.render, scanFrame: scan.frame, vector: vector.render, vectorFrame: vector.frame };
         }, { modulePath, limits }));
       } finally {
         await page.close();
       }
     }
     const median = (key) => samples.map((item) => item[key]).sort((a, b) => a - b)[Math.floor(runs / 2)].toFixed(1);
+    const p95 = (key) => samples.map((item) => item[key]).sort((a, b) => a - b)[Math.ceil(runs * 0.95) - 1].toFixed(1);
     console.log(`${name} (${runs} runs): load ${median("load")} ms, page 1 ${median("first")} ms, repeat ${median("repeated")} ms, page 2 ${median("next")} ms, page 1 text calls ${median("textCalls")}, compatible text ${median("textRender")} ms / ${median("syntheticCalls")} calls, unbatched ${median("unbatchedRender")} ms, hashes ${[...new Set(samples.map((sample) => `${sample.hash}/${sample.textHash}/${sample.unbatchedHash}`))].join(",")}`);
+    console.log(`  render median / frame p95: public warm ${median("repeated")} / ${p95("publicFrame")} ms, scan first ${median("scan")} / ${p95("scanFrame")} ms, vector first ${median("vector")} / ${p95("vectorFrame")} ms`);
   }
 } finally {
   await browser?.close();
   server.close();
+}
+
+function renderPdf(content, resources, images = []) {
+  const stream = (dictionary, bytes) =>
+    `<< ${dictionary} /Length ${bytes.length} >>\nstream\n${bytes}\nendstream`;
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << ${resources} >> /Contents 4 0 R >>`,
+    stream("", content),
+    ...images.map(({ dictionary, bytes }) => stream(dictionary, bytes.toString("latin1"))),
+  ];
+  let source = "%PDF-1.4\n";
+  const offsets = objects.map((value, index) => {
+    const offset = source.length;
+    source += `${index + 1} 0 obj\n${value}\nendobj\n`;
+    return offset;
+  });
+  const xref = source.length;
+  source += `xref\n0 ${offsets.length + 1}\n0000000000 65535 f \n`;
+  for (const offset of offsets) source += `${String(offset).padStart(10, "0")} 00000 n \n`;
+  source += `trailer\n<< /Size ${offsets.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(source, "latin1");
+}
+
+function scanPdf() {
+  const width = 1656, height = 2336;
+  const bytes = Buffer.alloc(Math.ceil(width / 8) * height, 255);
+  for (let y = 110; y < 2210; y++) {
+    if (y % 52 >= 22) continue;
+    const row = y * (width / 8);
+    for (let x = 14; x < 175; x++) bytes[row + x] = (x + (y >> 2)) % 11 < 8 ? 0x84 : 0xff;
+  }
+  return renderPdf("q 595 0 0 842 0 0 cm /Scan Do Q", "/XObject << /Scan 5 0 R >>", [{
+    dictionary: `/Type /XObject /Subtype /Image /ColorSpace /DeviceGray /Width ${width} /Height ${height} /BitsPerComponent 1 /Filter /FlateDecode`,
+    bytes: deflateSync(bytes),
+  }]);
+}
+
+function vectorPdf() {
+  const content = Array.from({ length: 4200 }, (_, index) =>
+    `${(index % 65) * 9} ${Math.floor(index / 65) * 12} 7 8 re B`).join("\n");
+  return renderPdf(`0.8 0.9 1 rg 0.2 0.3 0.7 RG 0.35 w\n${content}`, "");
 }

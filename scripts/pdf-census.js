@@ -19,7 +19,9 @@ async function pdfPaths(folder) {
 
 function featureStatus(feature) {
   if (feature === "operator:BX" || feature === "operator:EX") return "observed";
-  if (["shading:paint", "transparency:soft-mask", "transparency:blend-mode", "transparency:group"].includes(feature)) return "partial";
+  if (["shading:paint", "shading:radial", "image:inline", "transparency:soft-mask", "transparency:blend-mode", "transparency:group"].includes(feature) ||
+      feature === "image:filter:CCITTFaxDecode" || feature === "image:filter:CCF" ||
+      feature.startsWith("image:color:ICCBased") || feature.startsWith("pattern:")) return "partial";
   if (feature === "text:clip-mode" || feature.startsWith("operator:") ||
       feature.startsWith("shading:unsupported-type:") ||
       ["transparency:nonisolated-group", "transparency:knockout-group",
@@ -73,8 +75,9 @@ export async function censusDirectory(folder) {
     hashes.set(sha256, name);
     const result = { file: name, sha256, bytes: bytes.length, pageResults: [] };
     documents.push(result);
+    let pdf;
     try {
-      const pdf = await loadPdfCrumb(`data:application/pdf;base64,${bytes.toString("base64")}`);
+      pdf = await loadPdfCrumb(`data:application/pdf;base64,${bytes.toString("base64")}`);
       result.pages = pdf.pages.length;
       result.version = pdf.audit().version;
       result.warnings = pdf.warnings.slice();
@@ -87,6 +90,8 @@ export async function censusDirectory(folder) {
       }
     } catch (error) {
       result.error = error.message;
+    } finally {
+      pdf?.destroy();
     }
   }
   const unique = documents.filter((document) => !document.duplicateOf);

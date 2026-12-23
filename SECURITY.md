@@ -6,7 +6,7 @@ pdf-crumb is an experimental browser PDF renderer that may be used with untruste
 
 The renderer does not execute PDF JavaScript, launch files, submit forms, navigate remote actions, or process embedded active content. Active-content markers such as `/OpenAction`, `/AA`, `/JavaScript`, `/Launch`, `/SubmitForm`, `/GoToR`, `/URI`, `/EmbeddedFile`, `/RichMedia`, and `/XFA` are reported through `pdf.audit().activeContent` when diagnostics are enabled, but they are not acted on.
 
-Default security limits bound input size, decoded stream size, total decoded stream bytes, page count, page-tree depth, content operators, graphics stack depth, form XObject recursion, image dimensions, image pixels, embedded font bytes, CMap entries, and object stream expansion. Callers can tighten these limits:
+Default security limits bound streamed input size, parser value nesting, cross-reference and object expansion, decoded bytes, page geometry, graphics stack depth, and render-wide work across Forms, masks, and patterns. The renderer validates predictor geometry and checks native JPEG frame dimensions against the already bounded image dictionary before requesting a bitmap. Callers can tighten these limits:
 
 ```js
 import { loadPdfCrumb } from "./dist/pdf-crumb.viewer.min.js";
@@ -22,11 +22,11 @@ const pdf = await loadPdfCrumb(url, {
 });
 ```
 
-Pass an `AbortSignal` to cancel parse/fetch work. `renderPage` also accepts `signal` in its options for render-stage cancellation.
+Pass an `AbortSignal` to cancel loading, or pass `signal` to `renderPage` to cancel a single render. `destroy()` cancels the document and releases its installed fonts and cached bitmaps. Inspect `renderPage`'s `incomplete` flag and `unsupportedOperators` in production as well as development; unsupported or skipped content is not a guarantee of faithful rendering. Pass `{ repair: false }` if malformed or missing cross-references should be rejected rather than scanned and repaired.
 
 ## Recommended Deployment
 
-For untrusted third-party PDFs, run parsing and rendering in a dedicated Worker when possible. A worker boundary allows the host application to terminate stuck work and keeps heavy parsing off the UI thread. The in-process limits are still required; the worker is an additional containment layer, not a replacement.
+For untrusted third-party PDFs, load the viewer ESM in a dedicated module Worker and render to an `OffscreenCanvas`. The host can terminate the Worker at an application deadline, and parsing does not block the UI thread. A Worker is not a security sandbox: consider a separate origin for untrusted documents, apply a restrictive Content Security Policy, and keep the browser updated. The in-process limits still apply.
 
 Use the `viewer` or `text` distribution profiles for production embedding. The full profile includes diagnostics intended for development and comparison workflows.
 

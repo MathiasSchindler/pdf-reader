@@ -161,6 +161,8 @@
     let objectUrl = null;
     let loadToken = 0;
     let renderToken = 0;
+    let loadController = null;
+    let renderController = null;
 
     sampleButton.addEventListener("click", () => loadDocument(sampleUrl, "PDF.pdf"));
     previousButton.addEventListener("click", () => renderPage(pageIndex - 1));
@@ -199,12 +201,20 @@
     async function loadDocument(url, label) {
       const token = ++loadToken;
       ++renderToken;
+      loadController?.abort();
+      renderController?.abort();
+      pdf?.destroy();
+      const controller = new AbortController();
+      loadController = controller;
       pdf = null;
       setStatus(`Loading ${label}...`);
       updateButtons();
       try {
-        const loadedPdf = await loadPdfCrumb(url);
-        if (token !== loadToken) return;
+        const loadedPdf = await loadPdfCrumb(url, { signal: controller.signal });
+        if (token !== loadToken) {
+          loadedPdf.destroy();
+          return;
+        }
         pdf = loadedPdf;
         pageIndex = 0;
         await renderPage(0);
@@ -219,20 +229,25 @@
     async function renderPage(nextIndex) {
       if (!pdf) return;
       const token = ++renderToken;
+      renderController?.abort();
+      const controller = new AbortController();
+      renderController = controller;
       const currentPdf = pdf;
       pageIndex = Math.min(Math.max(nextIndex, 0), pdf.pages.length - 1);
       const currentPage = pageIndex;
       setStatus(`Rendering ${currentPage + 1} / ${currentPdf.pages.length}...`);
       try {
         const renderedCanvas = document.createElement("canvas");
-        await currentPdf.renderPage(currentPage, renderedCanvas, { scale: Number(scaleInput.value) || 1 });
+        const result = await currentPdf.renderPage(currentPage, renderedCanvas, {
+          scale: Number(scaleInput.value) || 1, signal: controller.signal,
+        });
         if (token !== renderToken) return;
         canvas.width = renderedCanvas.width;
         canvas.height = renderedCanvas.height;
         canvas.style.width = renderedCanvas.style.width;
         canvas.style.height = renderedCanvas.style.height;
         canvas.getContext("2d").drawImage(renderedCanvas, 0, 0);
-        setStatus(`${currentPage + 1} / ${currentPdf.pages.length}`);
+        setStatus(`${currentPage + 1} / ${currentPdf.pages.length}${result.incomplete ? " (partial rendering)" : ""}`);
       } catch (error) {
         if (token !== renderToken) return;
         setStatus(error.message, true);

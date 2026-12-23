@@ -68,7 +68,7 @@ assert.deepEqual(summary.features.find((row) => row.feature === "shading:paint")
   { file: "first.pdf", page: 1 }, { file: "second.pdf", page: 3 },
 ]);
 assert.equal(summarizeCensus([{ pageResults: [{ page: 1, features: { "image:filter:CCITTFaxDecode": 1 } }] }])
-  .features[0].status, "unsupported");
+  .features[0].status, "partial");
 assert.equal(summarizeCensus([{ pageResults: [{ page: 1, features: { "operator:BX": 1 } }] }])
   .features[0].status, "observed");
 

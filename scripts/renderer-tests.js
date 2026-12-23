@@ -88,6 +88,143 @@ try {
   await page.waitForFunction(() => typeof window.renderPdf === "function");
 
   const tests = [
+    ["uses the latest trailer and object generations from an incremental cross-reference table", async () => {
+      const base = pagePdf("1 0 0 rg 0 0 20 20 re f").toString("latin1");
+      const previous = Number(/startxref\n(\d+)/.exec(base)[1]);
+      const content = "0 0 1 rg 0 0 20 20 re f";
+      const update = [
+        [2, 0, "<< /Type /Pages /Kids [3 1 R] /Count 1 >>"],
+        [3, 1, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] /Contents 6 0 R >>"],
+        [5, 0, "<< /Type /Catalog /Pages 2 0 R >>"],
+        [6, 0, `<< /Length ${content.length} >>\nstream\n${content}\nendstream`],
+      ];
+      let source = base;
+      const entries = update.map(([id, generation, value]) => {
+        const offset = source.length;
+        source += `${id} ${generation} obj\n${value}\nendobj\n`;
+        return `${id} 1\n${String(offset).padStart(10, "0")} ${String(generation).padStart(5, "0")} n \n`;
+      });
+      const offset = source.length;
+      source += `xref\n${entries.join("")}trailer\n<< /Size 7 /Root 5 0 R /Prev ${previous} >>\nstartxref\n${offset}\n%%EOF\n`;
+      const result = await probe(page, Buffer.from(source, "latin1"), [[10, 10]], { repair: false });
+      assert.equal(result.parseMode, "xref");
+      assert.deepEqual(result.pixels, [[0, 0, 255, 255]]);
+    }],
+    ["resolves compressed page objects through a predicted cross-reference stream", async () => {
+      const result = await probe(page, xrefStreamPdf(), [[10, 10]], { repair: false });
+      assert.equal(result.parseMode, "xref");
+      assert.deepEqual(result.pixels, [[0, 0, 0, 255]]);
+    }],
+    ["honors page units, transformed strokes, and deferred clipping", async () => {
+      const pdf = graphicsPdf("10 w 25 25 50 50 re W S 0 1 0 rg 0 0 100 100 re f", "", [], "/UserUnit 2");
+      const result = await probe(page, pdf, [[44, 100], [100, 100], [20, 100]]);
+      assert.deepEqual(result.size, [200, 200]);
+      assert.deepEqual(result.pixels, [[0, 0, 0, 255], [0, 255, 0, 255], [255, 255, 255, 255]]);
+      const stroke = await probe(page, graphicsPdf("2 0 0 2 0 0 cm 4 w 10 25 m 40 25 l S"), [[50, 47], [50, 44]]);
+      assert.deepEqual(stroke.pixels, [[0, 0, 0, 255], [255, 255, 255, 255]]);
+    }],
+    ["renders normal annotation appearances in their transformed rectangles", async () => {
+      const content = "1 0 0 rg 0 0 10 20 re f";
+      const pdf = graphicsPdf("", "", [
+        [5, "<< /Type /Annot /Subtype /Widget /Rect [20 20 80 80] /AS /On /AP << /N << /On 6 0 R >> >> >>"],
+        [6, pdfStream("/Type /XObject /Subtype /Form /BBox [0 0 10 20] /Matrix [0 1 -1 0 0 0]", content)],
+      ], "/Annots [5 0 R]");
+      const result = await probe(page, pdf, [[40, 40], [10, 10]]);
+      assert.deepEqual(result.pixels, [[255, 0, 0, 255], [255, 255, 255, 255]]);
+    }],
+    ["paints raw and encoded inline images without interpreting their data as operators", async () => {
+      const pdf = graphicsPdf(
+        "q 50 0 0 100 0 0 cm BI /W 1 /H 1 /BPC 8 /CS /RGB ID \xff\0\0\nEI Q\n" +
+        "q 50 0 0 100 50 0 cm BI /W 1 /H 1 /BPC 8 /CS /RGB /F /AHx ID 0000FF>\nEI Q"
+      );
+      const result = await probe(page, pdf, [[25, 50], [75, 50]]);
+      assert.deepEqual(result.pixels, [[255, 0, 0, 255], [0, 0, 255, 255]]);
+      assert.deepEqual(result.unsupported, []);
+      assert.equal(result.census["image:inline"], 2);
+    }],
+    ["renders CCITT Group 3 and Group 4 runs and uses stencil polarity and fill color", async () => {
+      const fax = (bits) => Buffer.from(bits.padEnd(Math.ceil(bits.length / 8) * 8, "0").match(/.{8}/g).map((octet) => parseInt(octet, 2))).toString("latin1");
+      const image = (k, bytes, extra) => pdfStream(
+        `/Type /XObject /Subtype /Image /Width 8 /Height 2 /BitsPerComponent 1 /Filter /CCITTFaxDecode /DecodeParms << /Columns 8 /K ${k} >> ${extra}`,
+        fax(bytes)
+      );
+      const pdf = graphicsPdf(
+        "q 100 0 0 50 0 50 cm /Scan Do Q q 0 0 1 rg 100 0 0 50 0 0 cm /Stencil Do Q",
+        "/XObject << /Scan 5 0 R /Stencil 6 0 R >>", [
+          [5, image(-1, "001101101111", "/ColorSpace /DeviceGray")],
+          [6, image(0, "10110111011011", "/ImageMask true /Decode [1 0]")],
+        ]
+      );
+      const result = await probe(page, pdf, [[25, 25], [75, 25], [25, 75], [75, 75]]);
+      assert.deepEqual(result.pixels, [[255, 255, 255, 255], [0, 0, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]]);
+      assert.deepEqual(result.unsupported, []);
+    }],
+    ["paints a radial gradient, a colored tiling pattern, and a Gray matrix/TRC profile", async () => {
+      const profile = Buffer.alloc(158);
+      profile.writeUInt32BE(profile.length);
+      profile.write("GRAY", 16); profile.write("XYZ ", 20); profile.write("acsp", 36);
+      profile.writeUInt32BE(1, 128); profile.write("kTRC", 132);
+      profile.writeUInt32BE(144, 136); profile.writeUInt32BE(14, 140);
+      profile.write("curv", 144); profile.writeUInt32BE(1, 152); profile.writeUInt16BE(4 * 256, 156);
+      const pdf = graphicsPdf(
+        "q 0 50 100 50 re W n /Sh sh Q /Pattern cs /P scn 0 0 50 50 re f q 50 0 0 50 50 0 cm /Gray Do Q",
+        "/Shading << /Sh 5 0 R >> /Pattern << /P 6 0 R >> /XObject << /Gray 7 0 R >>", [
+          [5, "<< /ShadingType 3 /ColorSpace /DeviceRGB /Coords [50 75 0 50 75 25] /Extend [true true] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>"],
+          [6, pdfStream("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10", "0 1 0 rg 0 0 5 10 re f")],
+          [7, pdfStream("/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace [/ICCBased 8 0 R]", "\x80")],
+          [8, pdfStream("/N 1", profile.toString("latin1"))],
+        ]
+      );
+      const result = await probe(page, pdf, [[50, 25], [10, 25], [12, 72], [18, 72], [75, 75]]);
+      assert.ok(result.pixels[0][0] > 240 && result.pixels[0][2] < 16, JSON.stringify(result));
+      assert.deepEqual(result.pixels.slice(1, 4), [[0, 0, 255, 255], [0, 255, 0, 255], [255, 255, 255, 255]]);
+      assert.ok(result.pixels[4].slice(0, 3).every((channel) => channel >= 69 && channel <= 73), JSON.stringify(result));
+      assert.deepEqual(result.unsupported, []);
+    }],
+    ["clips unextended shadings and paints shading and uncolored tiling patterns", async () => {
+      const gradient = "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [20 0 80 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [1 0 0] /N 1 >> >>";
+      const pdf = graphicsPdf(
+        "q /Pattern cs /Axial scn 0 50 100 50 re f Q /PC cs 0 0 1 /Tile scn 0 0 100 50 re f",
+        `/ColorSpace << /PC [/Pattern /DeviceRGB] >> /Pattern << /Axial << /PatternType 2 /Shading ${gradient} >> /Tile 5 0 R >>`,
+        [[5, pdfStream("/Type /Pattern /PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10", "0 0 5 10 re f")]]
+      );
+      const result = await probe(page, pdf, [[10, 25], [50, 25], [90, 25], [12, 72], [18, 72]]);
+      assert.deepEqual(result.pixels, [
+        [255, 255, 255, 255], [255, 0, 0, 255], [255, 255, 255, 255], [0, 0, 255, 255], [255, 255, 255, 255],
+      ]);
+      assert.deepEqual(result.unsupported, []);
+    }],
+    ["installs complete CID TrueType fonts in a Worker and releases them on destroy", async () => {
+      const result = await page.evaluate(async () => {
+        const module = new URL("/src/pdf-lite/index.js", location.href).href;
+        const sample = new URL("/pdf-files/PDF.pdf", location.href).href;
+        const blob = URL.createObjectURL(new Blob([`
+          import { loadPdfCrumb } from ${JSON.stringify(module)};
+          try {
+            const pdf = await loadPdfCrumb(${JSON.stringify(sample)}, { repair: false });
+            const canvas = new OffscreenCanvas(1, 1);
+            await pdf.renderPage(0, canvas, { pixelRatio: 1 });
+            const installed = pdf.audit().fonts.filter((font) => font.embeddedFontLoaded).length;
+            const faces = self.fonts.size;
+            pdf.destroy();
+            let closed = false;
+            try { await pdf.renderPage(0, canvas); } catch (error) { closed = error.name === "AbortError"; }
+            postMessage({ width: canvas.width, installed, faces, remaining: self.fonts.size, closed });
+          } catch (error) { postMessage({ error: error.message }); }
+        `], { type: "application/javascript" }));
+        const worker = new Worker(blob, { type: "module" });
+        try {
+          return await new Promise((resolve, reject) => {
+            worker.onmessage = ({ data }) => resolve(data);
+            worker.onerror = (error) => reject(new Error(error.message));
+          });
+        } finally {
+          worker.terminate();
+          URL.revokeObjectURL(blob);
+        }
+      });
+      assert.deepEqual(result, { width: 595, installed: 7, faces: 7, remaining: 0, closed: true });
+    }],
     ["keeps object delimiters inside a content stream", async () => {
       const result = await render(page, pagePdf("0 0 20 20 re f\n% endobj endstream\n"));
       assert.equal(result.pages, 1);
@@ -232,10 +369,12 @@ try {
         return canvas.toDataURL("image/jpeg").split(",")[1];
       }), "base64");
       // One-channel JPEG mask: ten black pixels followed by ten white pixels.
-      const jpegMask = Buffer.from(
+      const legacyJpegMask = Buffer.from(
         "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAALCAABABQBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/AP8AP/r/AF+v+DXH/lBR+wz/AN3M/wDrYf7QVfv9X//Z",
         "base64"
       );
+      // Remove padding that was outside the declared quantization segment.
+      const jpegMask = Buffer.concat([legacyJpegMask.subarray(0, 89), legacyJpegMask.subarray(101)]);
       const flateImage = deflateSync(Buffer.from(Array.from({ length: 20 }, () => [255, 0, 0]).flat()));
       for (const format of ["jpeg", "flate"]) {
         for (const maskFormat of ["flate", "jpeg"]) {
@@ -741,6 +880,69 @@ function render(page, pdf, limits) {
     base64: pdf.toString("base64"),
     limits,
   });
+}
+
+function probe(page, pdf, points, options = {}) {
+  return page.evaluate(async ({ base64, points, options }) => {
+    const { loadPdfCrumb } = await import("/src/pdf-lite/index.js");
+    const pdf = await loadPdfCrumb(`data:application/pdf;base64,${base64}`, options);
+    const canvas = document.createElement("canvas");
+    try {
+      const result = await pdf.renderPage(0, canvas, { pixelRatio: 1 });
+      const context = canvas.getContext("2d");
+      return {
+        parseMode: pdf.audit().parseMode,
+        size: [canvas.width, canvas.height],
+        pixels: points.map(([x, y]) => [...context.getImageData(x, y, 1, 1).data]),
+        unsupported: [...result.unsupportedOperators.keys()],
+        census: (await pdf.censusPage(0)).features,
+      };
+    } finally {
+      pdf.destroy();
+    }
+  }, { base64: pdf.toString("base64"), points, options });
+}
+
+function pdfStream(dictionary, content) {
+  return `<< ${dictionary} /Length ${content.length} >>\nstream\n${content}\nendstream`;
+}
+
+function graphicsPdf(content, resources = "", objects = [], pageEntries = "") {
+  return buildPdf([
+    [1, "<< /Type /Catalog /Pages 2 0 R >>"],
+    [2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"],
+    [3, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources << ${resources} >> ${pageEntries} >>`],
+    [4, pdfStream("", content)],
+    ...objects,
+  ]);
+}
+
+function xrefStreamPdf() {
+  const page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] /Contents 4 0 R >>";
+  const objects = [
+    [1, "<< /Type /Catalog /Pages 2 0 R >>"],
+    [2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"],
+    [4, pdfStream("", "0 0 20 20 re f")],
+    [5, pdfStream("/Type /ObjStm /N 1 /First 4", `3 0 ${page}`)],
+  ];
+  let source = "%PDF-1.7\n";
+  const offsets = new Map();
+  for (const [id, value] of objects) {
+    offsets.set(id, source.length);
+    source += `${id} 0 obj\n${value}\nendobj\n`;
+  }
+  offsets.set(6, source.length);
+  const rows = Buffer.alloc(7 * 5);
+  for (const [id, offset] of offsets) {
+    rows[id * 5 + 1] = 1;
+    rows.writeUInt16BE(offset, id * 5 + 2);
+  }
+  rows[3 * 5 + 1] = 2;
+  rows.writeUInt16BE(5, 3 * 5 + 2);
+  const encoded = deflateSync(rows).toString("latin1");
+  source += `6 0 obj\n${pdfStream("/Type /XRef /Size 7 /W [1 2 1] /Root 1 0 R /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 4 >>", encoded)}\nendobj\n`;
+  source += `startxref\n${offsets.get(6)}\n%%EOF\n`;
+  return Buffer.from(source, "latin1");
 }
 
 function metrics(page, pdf, limits) {

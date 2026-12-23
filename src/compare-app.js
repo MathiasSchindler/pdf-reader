@@ -97,6 +97,7 @@ async function openDocument(source) {
   const token = ++loadToken;
   ++renderToken;
   renderController?.abort();
+  current?.lite?.destroy();
   if (current?.pdfjs) {
     current.pdfjs.destroy().catch((error) => console.error("Could not close PDF.js document:", error));
   }
@@ -118,6 +119,7 @@ async function openDocument(source) {
     loadPdfJsDocument(source.url),
   ]);
   if (token !== loadToken) {
+    if (lite.status === "fulfilled") lite.value.destroy();
     if (pdfjs.status === "fulfilled") {
       await pdfjs.value.destroy().catch((error) => console.error("Could not close PDF.js document:", error));
     }

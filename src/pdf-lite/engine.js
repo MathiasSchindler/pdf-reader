@@ -1,3 +1,6 @@
+import { decodeCcitt } from "./ccitt.js";
+import { calibratedImageColor, iccImageColor } from "./image-color.js";
+
 const WHITESPACE = new Set([0, 9, 10, 12, 13, 32]);
 const DELIMITERS = new Set([40, 41, 60, 62, 91, 93, 123, 125, 47, 37]);
 const WIN_ANSI = new Map([
@@ -30,6 +33,8 @@ const MD5_SHIFTS = [
 export const DEFAULT_SECURITY_LIMITS = Object.freeze({
   maxInputBytes: 128 * 1024 * 1024,
   maxObjects: 200_000,
+  maxXrefSections: 128,
+  maxValueDepth: 64,
   maxObjectStreams: 4096,
   maxObjectsPerObjectStream: 10_000,
   maxPages: 10_000,
@@ -39,6 +44,8 @@ export const DEFAULT_SECURITY_LIMITS = Object.freeze({
   maxPagePixels: 16_000_000,
   maxTransparencyPixels: 4_000_000,
   maxActiveTransparencyPixels: 12_000_000,
+  maxRenderPatternPixels: 12_000_000,
+  maxColorFunctionNodes: 4096,
   maxCachedContentBytes: 16 * 1024 * 1024,
   maxCachedImagePixels: 4_000_000,
   maxContentStreamBytes: 64 * 1024 * 1024,
@@ -77,23 +84,21 @@ export async function loadPdfLite(url, options = {}) {
   if (!response.ok) {
     throw new Error(`Could not fetch ${url}: ${response.status}`);
   }
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  assertWithinLimit("Input PDF size", bytes.byteLength, limits.maxInputBytes);
-  const pdf = new PdfLiteDocument(bytes, url, { limits, signal: options.signal, password: options.password });
-  await pdf.parse();
-  // Reject obviously broken files that parsed to nothing useful. These are
-  // structural minimums; any real PDF clears them trivially. Rejecting here
-  // gives callers a clear error instead of an empty 0-page document.
-  if (!pdf.source.includes("%PDF-")) {
+  const bytes = await readBoundedStream(response.body, "Input PDF size", limits.maxInputBytes, options.signal);
+  if (!bytes.subarray(0, 1024).some((byte, index, prefix) =>
+    byte === 37 && prefix[index + 1] === 80 && prefix[index + 2] === 68 && prefix[index + 3] === 70 && prefix[index + 4] === 45)) {
     throw new Error("Invalid PDF: missing %PDF- header.");
   }
-  if (pdf.objects.size === 0) {
-    throw new Error("Invalid PDF: no objects could be parsed.");
+  const pdf = new PdfLiteDocument(bytes, url, { limits, signal: options.signal, password: options.password, repair: options.repair });
+  try {
+    await pdf.parse();
+    if (pdf.objects.size === 0) throw new Error("Invalid PDF: no objects could be parsed.");
+    if (pdf.pages.length === 0) throw new Error("Invalid PDF: no pages found.");
+    return pdf;
+  } catch (error) {
+    pdf.destroy();
+    throw error;
   }
-  if (pdf.pages.length === 0) {
-    throw new Error("Invalid PDF: no pages found.");
-  }
-  return pdf;
 }
 
 class PdfLiteDocument {
@@ -101,8 +106,10 @@ class PdfLiteDocument {
     this.bytes = bytes;
     this.url = url;
     this.limits = securityLimits(options.limits);
-    this.signal = options.signal || null;
+    this.lifetime = new AbortController();
+    this.signal = options.signal ? AbortSignal.any([options.signal, this.lifetime.signal]) : this.lifetime.signal;
     this.password = options.password ?? "";
+    this.repair = options.repair !== false;
     this.source = bytesToBinaryString(bytes);
     this.objects = new Map();
     this.directObjects = 0;
@@ -110,11 +117,13 @@ class PdfLiteDocument {
     this.decodedObjectStreams = 0;
     this.filters = new Map();
     this.fonts = new Map();
+    this.fontFaces = [];
     this.pages = [];
     this.warnings = [];
     this.activeContent = new Map();
     this.decodedDocumentBytes = 0;
     this.decodedStreamCache = new WeakMap();
+    this.faxCache = new WeakMap();
     this.contentTokenCache = new Map();
     this.cachedContentBytes = 0;
     if (ENABLE_IMAGES) {
@@ -125,7 +134,21 @@ class PdfLiteDocument {
 
   async parse() {
     this.checkpoint();
-    this.readDirectObjects();
+    try {
+      await this.readXref();
+      this.readIndexedObjects();
+      this.parseMode = "xref";
+    } catch (error) {
+      if (!this.repair || this.signal.aborted || error instanceof PdfLimitError) throw error;
+      this.objects.clear();
+      this.filters.clear();
+      this.directObjects = 0;
+      this.xref = null;
+      this.trailer = null;
+      this.parseMode = "repair";
+      this.warnings.push(`Cross-reference repair: ${error.message}`);
+      this.readDirectObjects();
+    }
     try {
       this.decryptStandardDocument();
     } finally {
@@ -141,6 +164,22 @@ class PdfLiteDocument {
     assertNotAborted(this.signal);
   }
 
+  destroy() {
+    this.lifetime.abort();
+    for (const [fontSet, face] of this.fontFaces) fontSet.delete(face);
+    this.fontFaces.length = 0;
+    if (ENABLE_IMAGES) for (const entry of this.imageCache.values()) evictImage(this, entry);
+    this.contentTokenCache.clear();
+    this.cachedContentBytes = 0;
+    this.decodedStreamCache = new WeakMap();
+    this.faxCache = new WeakMap();
+    this.objects.clear();
+    this.fonts.clear();
+    this.pages.length = 0;
+    this.source = "";
+    this.bytes = null;
+  }
+
   limit(name, value, maximum) {
     assertWithinLimit(name, value, maximum);
   }
@@ -151,6 +190,7 @@ class PdfLiteDocument {
         url: this.url,
         version: this.source.match(/%PDF-([^\r\n]+)/)?.[1] || "unknown",
         pages: this.pages.length,
+        parseMode: this.parseMode,
       };
     }
     return {
@@ -161,6 +201,7 @@ class PdfLiteDocument {
       objectStreams: this.objectStreams,
       decodedObjectStreams: this.decodedObjectStreams,
       pages: this.pages.length,
+      parseMode: this.parseMode,
       filters: Object.fromEntries(Array.from(this.filters).sort()),
       fonts: Array.from(this.fonts.values()).map((font) => ({
         name: font.resourceName,
@@ -212,16 +253,25 @@ class PdfLiteDocument {
       const features = new Map();
       const errors = [];
       const activeForms = new Set();
+      let operators = 0;
       const record = (name) => features.set(name, (features.get(name) || 0) + 1);
       const inspect = async (tokens, resources, depth) => {
         const operands = [];
         for (const token of tokens) {
           this.checkpoint();
-          if (token.type !== "operator") {
+          if (token.type === "image") {
+            this.limit("Census content operators", ++operators, this.limits.maxContentOperators);
+            record("image:inline");
+            for (const filter of normalizeFilters(token.value.value.Filter)) record(`image:filter:${filter}`);
+            operands.length = 0;
+            continue;
+          }
+          if (token.type === "value") {
             operands.push(token.value);
             if (operands.length > this.limits.maxOperands) throw new Error(`PDF limit exceeded: content operands > ${this.limits.maxOperands}`);
             continue;
           }
+          this.limit("Census content operators", ++operators, this.limits.maxContentOperators);
           const values = operands.splice(0);
           const name = values.at(-1);
           switch (token.value) {
@@ -235,12 +285,16 @@ class PdfLiteDocument {
               record("shading:paint");
               const shading = this.resolve(this.resolve(resources?.Shading)?.[name]);
               if (shading?.ShadingType === 2) record("shading:axial");
+              else if (shading?.ShadingType === 3) record("shading:radial");
               else record(`shading:unsupported-type:${shading?.ShadingType || "unknown"}`);
               break;
             }
-            case "BI":
-              record("image:inline");
+            case "scn":
+            case "SCN": {
+              const pattern = this.resolve(this.resolve(resources?.Pattern)?.[name]);
+              if (pattern) record(`pattern:${pattern.PatternType}:${pattern.PaintType ?? "shading"}`);
               break;
+            }
             case "Tr":
               if ([4, 5, 6, 7].includes(Number(name))) record("text:clip-mode");
               break;
@@ -293,6 +347,7 @@ class PdfLiteDocument {
                 const bits = this.resolve(dictionary.BitsPerComponent);
                 if (bits !== undefined) record(`image:bits:${bits}`);
                 for (const filter of normalizeFilters(this.resolve(dictionary.Filter))) record(`image:filter:${filter}`);
+                if (dictionary.ColorSpace) record(`image:color:${colorSpaceLabel(this.resolveImageColorSpace(dictionary.ColorSpace, resources))}`);
                 if (dictionary.SMask) record("image:soft-mask");
                 if (dictionary.Mask) record("image:mask");
                 if (dictionary.ImageMask) record("image:stencil");
@@ -315,6 +370,7 @@ class PdfLiteDocument {
                     const formTokens = this.tokenizeCached(dictionary, bytesToBinaryString(bytes));
                     await inspect(formTokens, this.resolve(dictionary.Resources) || resources, depth + 1);
                   } catch (error) {
+                    if (this.signal.aborted || error instanceof PdfLimitError) throw error;
                     errors.push(`Form XObject ${object.id}: ${error.message}`);
                   } finally {
                     activeForms.delete(object.id);
@@ -331,6 +387,19 @@ class PdfLiteDocument {
         }
       };
       await inspect(await this.pageTokens(page, index), page.resources, 0);
+      const annotations = this.resolve(page.object.Annots);
+      if (Array.isArray(annotations)) {
+        for (const ref of annotations) {
+          const annotation = this.resolve(ref);
+          if (annotation) record(`annotation:${annotation.Subtype || "unknown"}`);
+        }
+        for (const { object } of this.annotationAppearances(page)) {
+          if (!object) continue;
+          record("annotation:normal-appearance");
+          const bytes = await this.decodeStream(object.stream.bytes, object.value, this.limits.maxContentStreamBytes);
+          await inspect(this.tokenizeCached(object.value, bytesToBinaryString(bytes)), this.resolve(object.value.Resources) || page.resources, 1);
+        }
+      }
       return { features: Object.fromEntries(Array.from(features).sort()), errors };
   }
 
@@ -343,37 +412,28 @@ class PdfLiteDocument {
     const record = (name) => {
       this.activeContent.set(name, (this.activeContent.get(name) || 0) + 1);
     };
-    const visit = (value) => {
-      this.checkpoint();
-      if (!value || typeof value !== "object" || scanned >= this.limits.maxAuditNodes) {
-        return;
-      }
-      if (visited.has(value)) {
-        return;
-      }
-      visited.add(value);
-      scanned += 1;
-      if (Array.isArray(value)) {
-        for (const item of value) visit(this.resolve(item));
-        return;
-      }
-      const type = this.resolve(value.Type);
-      const subtype = this.resolve(value.Subtype);
-      const actionType = this.resolve(value.S);
-      for (const marker of [type, subtype, actionType]) {
-        if (typeof marker === "string" && ACTIVE_CONTENT_TYPES.has(marker)) {
-          record(marker);
-        }
-      }
-      for (const [key, child] of Object.entries(value)) {
-        if (ACTIVE_CONTENT_KEYS.has(key)) {
-          record(key);
-        }
-        visit(this.resolve(child));
-      }
-    };
+    const pending = [];
     for (const object of this.objects.values()) {
-      visit(object.value);
+      pending.push(object.value);
+      while (pending.length && scanned < this.limits.maxAuditNodes) {
+        this.checkpoint();
+        const value = this.resolve(pending.pop());
+        if (!value || typeof value !== "object" || visited.has(value)) continue;
+        visited.add(value);
+        scanned++;
+        if (Array.isArray(value)) {
+          for (const item of value) if (item && typeof item === "object") pending.push(item);
+          continue;
+        }
+        for (const marker of [value.Type, value.Subtype, value.S]) {
+          const resolved = this.resolve(marker);
+          if (ACTIVE_CONTENT_TYPES.has(resolved)) record(resolved);
+        }
+        for (const [key, child] of Object.entries(value)) {
+          if (ACTIVE_CONTENT_KEYS.has(key)) record(key);
+          if (child && typeof child === "object") pending.push(child);
+        }
+      }
       if (scanned >= this.limits.maxAuditNodes) {
         this.warnings.push(`Active-content audit truncated at ${this.limits.maxAuditNodes} nodes.`);
         break;
@@ -389,13 +449,47 @@ class PdfLiteDocument {
     return colorSpace;
   }
 
+  resolveImageColorSpace(value, resources) {
+    const space = this.resolve(value);
+    const aliases = { G: "DeviceGray", RGB: "DeviceRGB", CMYK: "DeviceCMYK" };
+    return this.resolve(typeof space === "string" ?
+      this.resolve(resources?.ColorSpace)?.[space] ?? aliases[space] ?? space : space);
+  }
+
+  async decodeImageStream(object, width, height) {
+    const { value: dictionary, stream } = object;
+    const filters = normalizeFilters(this.resolve(dictionary.Filter));
+    if (filters.at(-1) === "CCITTFaxDecode" || filters.at(-1) === "CCF") {
+      const cached = this.faxCache.get(dictionary);
+      if (cached) return cached;
+      const parameters = this.resolve(dictionary.DecodeParms ?? dictionary.DP);
+      const params = this.resolve(Array.isArray(parameters) ? parameters.at(-1) : parameters) ?? {};
+      const encoded = filters.length > 1 ? await this.decodeStream(stream.bytes, { Filter: filters.slice(0, -1) }) : stream.bytes;
+      const existing = this.faxCache.get(dictionary);
+      if (existing) return existing;
+      const length = Math.ceil(width / 8) * height;
+      this.limit("Decoded CCITT image bytes", length, this.limits.maxDecodedStreamBytes);
+      this.limit("Decoded document stream bytes", this.decodedDocumentBytes + length, this.limits.maxDecodedDocumentBytes);
+      const decoded = decodeCcitt(encoded, width, height, params, () => this.checkpoint());
+      this.decodedDocumentBytes += decoded.length;
+      this.faxCache.set(dictionary, decoded);
+      return decoded;
+    }
+    return applyImageDecodeParms(await this.decodeStream(stream.bytes, dictionary), dictionary, width, height, this);
+  }
+
   async renderPage(index, canvas, options = {}) {
     this.checkpoint();
     const page = this.pages[index];
     if (!page) {
       throw new Error(`Page ${index + 1} not found`);
     }
-    const scale = options.scale || 1;
+    const zoom = options.scale ?? 1;
+    const scale = zoom * page.userUnit;
+    const pixelRatio = options.pixelRatio ?? globalThis.devicePixelRatio ?? 1;
+    if (!Number.isFinite(scale) || scale <= 0 || !Number.isFinite(pixelRatio) || pixelRatio <= 0) {
+      throw new Error("Invalid PDF render scale or pixel ratio.");
+    }
     const mediaBox = page.mediaBox || [0, 0, 595, 842];
     const pageBox = page.cropBox || mediaBox;
     const rawWidth = Math.abs(pageBox[2] - pageBox[0]);
@@ -409,39 +503,40 @@ class PdfLiteDocument {
     const boxHeight = safeHeight;
     const width = rotation === 90 || rotation === 270 ? boxHeight : boxWidth;
     const height = rotation === 90 || rotation === 270 ? boxWidth : boxHeight;
-    const pixelRatio = window.devicePixelRatio || 1;
-    const pixelWidth = Math.min(this.limits.maxPageDimensionPx, Math.max(1, Math.floor(width * scale * pixelRatio)));
-    const pixelHeight = Math.min(this.limits.maxPageDimensionPx, Math.max(1, Math.floor(height * scale * pixelRatio)));
+    const pixelWidth = Math.max(1, Math.floor(width * scale * pixelRatio));
+    const pixelHeight = Math.max(1, Math.floor(height * scale * pixelRatio));
     this.limit("Page canvas pixels", pixelWidth * pixelHeight, this.limits.maxPagePixels);
+    this.limit("Page canvas dimension", Math.max(pixelWidth, pixelHeight), this.limits.maxPageDimensionPx);
     canvas.width = pixelWidth;
     canvas.height = pixelHeight;
-    canvas.style.width = `${Math.floor(width * scale)}px`;
-    canvas.style.height = `${Math.floor(height * scale)}px`;
+    if (canvas.style) {
+      canvas.style.width = `${Math.floor(width * scale)}px`;
+      canvas.style.height = `${Math.floor(height * scale)}px`;
+    }
     const context = canvas.getContext("2d");
+    if (!context) throw new Error("Could not allocate PDF canvas context.");
     context.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
     context.fillStyle = "#fff";
     context.fillRect(0, 0, width * scale, height * scale);
     const renderer = new ContentRenderer(this, page, context, { scale, width, height, boxWidth, boxHeight, rotation, originX: pageBox[0], originY: pageBox[1], pixelRatio, fontMode: options.fontMode || "stable", signal: options.signal });
-    const tokens = await this.pageTokens(page, index);
-    this.checkpoint();
-    await renderer.interpret(tokens);
-    return { unsupportedOperators: ENABLE_DIAGNOSTICS ? renderer.unsupportedOperators : new Map() };
+    assertNotAborted(renderer.signal);
+    context.save();
+    try {
+      const tokens = await this.pageTokens(page, index);
+      this.checkpoint();
+      await renderer.interpret(tokens);
+    } finally {
+      renderer.clearStack();
+      context.restore();
+    }
+    await renderer.paintAnnotations();
+    return { unsupportedOperators: renderer.unsupportedOperators, incomplete: renderer.unsupportedOperators.size > 0 };
   }
 
   async pageTokens(page, index) {
     const cached = this.cachedTokens(page);
     if (cached) return cached;
-    const streams = await this.getPageContentStreams(page);
-    const decoded = [];
-    let totalBytes = 0;
-    for (const stream of streams) {
-      totalBytes += stream.length;
-      if (totalBytes > this.limits.maxContentStreamBytes) {
-        if (ENABLE_DIAGNOSTICS) this.warnings.push(`Content stream truncated at ${this.limits.maxContentStreamBytes} bytes for page ${index + 1}.`);
-        break;
-      }
-      decoded.push(stream);
-    }
+    const decoded = await this.getPageContentStreams(page, index);
     const existing = this.cachedTokens(page);
     if (existing) return existing;
     return this.tokenizeCached(page, decoded.map((stream) => bytesToBinaryString(stream)).join("\n"));
@@ -456,7 +551,7 @@ class PdfLiteDocument {
   }
 
   tokenizeCached(key, content) {
-    const tokens = tokenizeContent(content, this.limits.maxContentTokens);
+    const tokens = tokenizeContent(content, this.limits);
     const bytes = content.length * 2 + tokens.length * 48;
     if (bytes <= this.limits.maxCachedContentBytes) {
       while (this.cachedContentBytes + bytes > this.limits.maxCachedContentBytes) {
@@ -470,19 +565,141 @@ class PdfLiteDocument {
     return tokens;
   }
 
+  async readXref() {
+    const start = this.source.lastIndexOf("startxref");
+    const tail = start < 0 ? null : /^startxref\s+(\d+)\s+%%EOF\b/.exec(this.source.slice(start, start + 80));
+    if (!tail) throw new Error("Missing startxref.");
+    const entries = new Map(), visited = new Set(), trailer = Object.create(null);
+    let rows = 0;
+    const charge = (count) => {
+      rows += count;
+      this.limit("Cross-reference rows", rows, this.limits.maxObjects);
+    };
+    const readSection = async (offset) => {
+      this.checkpoint();
+      if (!Number.isSafeInteger(offset) || offset <= 0 || offset >= this.bytes.length || visited.has(offset)) {
+        throw new Error("Invalid or circular cross-reference offset.");
+      }
+      visited.add(offset);
+      this.limit("Cross-reference sections", visited.size, this.limits.maxXrefSections);
+      if (this.source.startsWith("xref", offset) && isPdfDelimiter(this.source.charCodeAt(offset + 4))) {
+        const parser = new PdfValueParser(this.source, offset + 4, this.limits.maxValueDepth);
+        const section = new Map();
+        for (;;) {
+          parser.skipWhitespace();
+          if (this.source.startsWith("trailer", parser.position)) {
+            parser.position += 7;
+            const dictionary = parser.parseValue();
+            if (!dictionary || typeof dictionary !== "object" || Array.isArray(dictionary)) throw new Error("Invalid PDF trailer.");
+            return { section, dictionary };
+          }
+          const first = readXrefInteger(parser);
+          const count = readXrefInteger(parser);
+          charge(count);
+          for (let index = 0; index < count; index++) {
+            const position = readXrefInteger(parser);
+            const generation = readXrefInteger(parser);
+            const type = parser.readAtom();
+            if (type !== "n" && type !== "f") throw new Error("Invalid cross-reference table entry.");
+            section.set(first + index, { type: type === "n" ? 1 : 0, position, generation });
+          }
+        }
+      }
+      const { value: dictionary, stream } = this.indirectObjectAt(offset);
+      const widths = dictionary?.W;
+      const rowSize = Array.isArray(widths) && widths.length === 3 &&
+        widths.every((width) => Number.isInteger(width) && width >= 0 && width <= 6) && widths.reduce((a, b) => a + b, 0);
+      const ranges = dictionary?.Index ?? [0, dictionary?.Size];
+      if (dictionary?.Type !== "XRef" || !stream || !rowSize || !Array.isArray(ranges) || ranges.length % 2 !== 0 ||
+          !ranges.every((value) => Number.isSafeInteger(value) && value >= 0)) throw new Error("Invalid cross-reference stream.");
+      let size = 0;
+      for (let index = 1; index < ranges.length; index += 2) size += ranges[index];
+      charge(size);
+      let bytes = await this.decodeStream(stream.bytes, dictionary);
+      const params = dictionary.DecodeParms;
+      if (params?.Predictor > 1) bytes = applyImageDecodeParms(bytes, dictionary, rowSize, size, this);
+      if (bytes.length !== size * rowSize) throw new Error("Invalid cross-reference stream length.");
+      const section = new Map();
+      let cursor = 0;
+      const field = (width) => {
+        let value = 0;
+        for (let index = 0; index < width; index++) value = value * 256 + bytes[cursor++];
+        return value;
+      };
+      for (let range = 0; range < ranges.length; range += 2) {
+        for (let index = 0; index < ranges[range + 1]; index++) {
+          const type = widths[0] ? field(widths[0]) : 1;
+          const position = field(widths[1]), generation = field(widths[2]);
+          section.set(ranges[range] + index, { type, position, generation });
+        }
+      }
+      return { section, dictionary };
+    };
+    let offset = Number(tail[1]);
+    while (offset !== undefined) {
+      const { section, dictionary } = await readSection(offset);
+      if (dictionary.XRefStm !== undefined) {
+        const hybrid = await readSection(dictionary.XRefStm);
+        for (const [id, entry] of hybrid.section) section.set(id, entry);
+      }
+      for (const [id, entry] of section) if (!entries.has(id)) entries.set(id, entry);
+      for (const [key, value] of Object.entries(dictionary)) if (!(key in trailer)) trailer[key] = value;
+      offset = dictionary.Prev;
+    }
+    if (!trailer.Root?.ref || !entries.has(trailer.Root.ref)) throw new Error("Missing cross-reference catalog.");
+    this.xref = entries;
+    this.trailer = trailer;
+  }
+
+  indirectObjectAt(offset, lengthFor = null) {
+    const header = /(\d+)[\x00\t\n\f\r ]+(\d+)[\x00\t\n\f\r ]+obj\b/y;
+    header.lastIndex = offset;
+    const match = header.exec(this.source);
+    if (!match) throw new Error(`Missing PDF object header at byte ${offset}.`);
+    const parser = new PdfValueParser(this.source, header.lastIndex, this.limits.maxValueDepth);
+    const value = parser.parseValue();
+    parser.skipWhitespace();
+    const stream = extractStream(this.source, this.bytes, parser.position, value, lengthFor);
+    parser.position = stream?.end ?? parser.position;
+    parser.skipWhitespace();
+    if (!this.source.startsWith("endobj", parser.position)) throw new Error(`Unterminated PDF object ${match[1]}.`);
+    return { id: Number(match[1]), generation: Number(match[2]), value, stream };
+  }
+
+  readIndexedObjects() {
+    const loading = new Set();
+    const read = (id, generation) => {
+      this.checkpoint();
+      const entry = this.xref.get(id);
+      if (entry?.type !== 1 || entry.generation !== generation) return null;
+      if (this.objects.has(id)) return this.objects.get(id);
+      if (loading.has(id)) throw new Error("Circular PDF stream length.");
+      this.limit("Stream length reference depth", loading.size + 1, this.limits.maxValueDepth);
+      loading.add(id);
+      try {
+        const object = this.indirectObjectAt(entry.position, (reference) => read(reference.ref, reference.generation)?.value);
+        if (object.id !== id || object.generation !== generation) throw new Error(`Cross-reference does not match object ${id}.`);
+        this.objects.set(id, object);
+        this.directObjects++;
+        recordFilter(this.filters, object.value);
+        return object;
+      } finally {
+        loading.delete(id);
+      }
+    };
+    for (const [id, entry] of this.xref) if (entry.type === 1) read(id, entry.generation);
+  }
+
   readDirectObjects() {
-    const objectPattern = /(\d+)\s+(\d+)\s+obj\b/g;
+    const objectPattern = /(?<!\d)(\d{1,15})[\x00\t\n\f\r ]+(\d{1,5})[\x00\t\n\f\r ]+obj\b/g;
     let match;
     while ((match = objectPattern.exec(this.source))) {
       this.checkpoint();
-      if (this.objects.size >= this.limits.maxObjects) {
-        if (ENABLE_DIAGNOSTICS) this.warnings.push(`Object limit reached (${this.limits.maxObjects}); ignoring remaining objects.`);
-        break;
-      }
+      this.limit("Objects in repair scan", this.directObjects + 1, this.limits.maxObjects);
       const id = Number(match[1]);
       const generation = Number(match[2]);
       const start = match.index + match[0].length;
-      const parser = new PdfValueParser(this.source, start);
+      const parser = new PdfValueParser(this.source, start, this.limits.maxValueDepth);
       const value = parser.parseValue();
       parser.skipWhitespace();
       const stream = extractStream(this.source, this.bytes, parser.position, value);
@@ -500,12 +717,12 @@ class PdfLiteDocument {
   decryptStandardDocument() {
     const startxref = this.source.lastIndexOf("startxref");
     let trailerIndex = this.source.lastIndexOf("trailer", startxref);
-    let trailer = null;
-    while (trailerIndex >= 0 && !trailer?.Encrypt) {
-      trailer = new PdfValueParser(this.source, trailerIndex + 7).parseValue();
-      trailerIndex = this.source.lastIndexOf("trailer", trailerIndex - 1);
+    let trailer = this.trailer;
+    while (!this.trailer && trailerIndex >= 0 && !trailer?.Encrypt) {
+      trailer = new PdfValueParser(this.source, trailerIndex + 7, this.limits.maxValueDepth).parseValue();
+      trailerIndex = trailerIndex ? this.source.lastIndexOf("trailer", trailerIndex - 1) : -1;
     }
-    if (!trailer?.Encrypt) {
+    if (!this.trailer && !trailer?.Encrypt) {
       trailer = Array.from(this.objects.values()).reverse().find((object) => object.value?.Type === "XRef" && object.value.Encrypt)?.value;
     }
     if (!trailer?.Encrypt) return;
@@ -554,38 +771,36 @@ class PdfLiteDocument {
   async readObjectStreams() {
     const streams = Array.from(this.objects.values()).filter((object) => object.value?.Type === "ObjStm" && object.stream);
     this.objectStreams = streams.length;
-    const streamLimit = Math.min(streams.length, this.limits.maxObjectStreams);
-    if (streams.length > this.limits.maxObjectStreams && ENABLE_DIAGNOSTICS) {
-      this.warnings.push(`Object stream list truncated from ${streams.length} to ${this.limits.maxObjectStreams}.`);
-    }
-    for (const object of streams.slice(0, streamLimit)) {
+    this.limit("Object streams", streams.length, this.limits.maxObjectStreams);
+    for (const object of streams) {
       this.checkpoint();
       try {
         const decoded = await this.decodeStream(object.stream.bytes, object.value);
         const headerLength = Number(resolvePrimitive(this, object.value.First)) || 0;
         const declaredObjectCount = Number(resolvePrimitive(this, object.value.N)) || 0;
-        const objectCount = Math.min(declaredObjectCount, this.limits.maxObjectsPerObjectStream);
-        if (declaredObjectCount > this.limits.maxObjectsPerObjectStream && ENABLE_DIAGNOSTICS) {
-          this.warnings.push(`Object stream ${object.id} truncated from ${declaredObjectCount} to ${this.limits.maxObjectsPerObjectStream} objects.`);
-        }
+        this.limit("Objects per object stream", declaredObjectCount, this.limits.maxObjectsPerObjectStream);
         const decodedText = bytesToBinaryString(decoded);
         const header = decodedText.slice(0, headerLength).trim().split(/\s+/).map(Number);
         const body = decodedText.slice(headerLength);
-        for (let index = 0; index < objectCount; index += 1) {
+        for (let index = 0; index < declaredObjectCount; index += 1) {
           const objectId = header[index * 2];
           const offset = header[index * 2 + 1];
           if (!Number.isFinite(objectId) || !Number.isFinite(offset)) {
             continue;
           }
-          const parser = new PdfValueParser(body, offset);
+          const entry = this.xref?.get(objectId);
+          if (this.xref && (entry?.type !== 2 || entry.position !== object.id || entry.generation !== index)) continue;
+          const parser = new PdfValueParser(body, offset, this.limits.maxValueDepth);
           const value = parser.parseValue();
           if (!this.objects.has(objectId)) {
+            this.limit("Objects", this.objects.size + 1, this.limits.maxObjects);
             this.objects.set(objectId, { id: objectId, generation: 0, value, stream: null, compressedIn: object.id });
             recordFilter(this.filters, value);
           }
         }
         this.decodedObjectStreams += 1;
       } catch (error) {
+        if (this.signal.aborted || error instanceof PdfLimitError) throw error;
         if (ENABLE_DIAGNOSTICS) {
           this.warnings.push(`Could not decode object stream ${object.id}: ${error.message}`);
         }
@@ -594,7 +809,8 @@ class PdfLiteDocument {
   }
 
   collectPages() {
-    const catalog = Array.from(this.objects.values()).find((object) => object.value?.Type === "Catalog")?.value;
+    const catalog = this.xref ? this.resolve(this.trailer.Root) :
+      Array.from(this.objects.values()).find((object) => object.value?.Type === "Catalog")?.value;
     const pagesRoot = this.resolve(catalog?.Pages);
     this.pages = [];
     this.walkPages(pagesRoot, {}, 0, new Set());
@@ -605,13 +821,7 @@ class PdfLiteDocument {
     if (!node) {
       return;
     }
-    if (depth > this.limits.maxPageDepth) {
-      if (ENABLE_DIAGNOSTICS) this.warnings.push(`Page tree depth limit (${this.limits.maxPageDepth}) reached.`);
-      return;
-    }
-    if (this.pages.length >= this.limits.maxPages) {
-      return;
-    }
+    this.limit("Page tree depth", depth, this.limits.maxPageDepth);
     if (typeof node === "object" && node !== null) {
       if (visited.has(node)) {
         if (ENABLE_DIAGNOSTICS) this.warnings.push("Cycle detected in page tree; bailing out of branch.");
@@ -626,23 +836,21 @@ class PdfLiteDocument {
       rotate: normalizeRotation(this.resolve(node.Rotate) ?? inherited.rotate ?? 0),
     };
     if (node.Type === "Page") {
+      this.limit("Page count", this.pages.length + 1, this.limits.maxPages);
       this.pages.push({
         object: node,
         resources: nextInherited.resources,
-        mediaBox: nextInherited.mediaBox || [0, 0, 595, 842],
-        cropBox: nextInherited.cropBox,
+        mediaBox: orderedBox(nextInherited.mediaBox) || [0, 0, 595, 842],
+        cropBox: intersectPageBoxes(nextInherited.mediaBox, nextInherited.cropBox),
         rotate: nextInherited.rotate,
+        userUnit: positiveNumber(this.resolve(node.UserUnit)) ?? 1,
         contents: node.Contents,
       });
       return;
     }
     const kids = this.resolve(node.Kids) || [];
-    const limit = Math.min(kids.length, this.limits.maxPageKids);
-    if (kids.length > this.limits.maxPageKids && ENABLE_DIAGNOSTICS) {
-      this.warnings.push(`Page kids array truncated from ${kids.length} to ${this.limits.maxPageKids}.`);
-    }
-    for (let index = 0; index < limit; index += 1) {
-      if (this.pages.length >= this.limits.maxPages) break;
+    this.limit("Page children", kids.length, this.limits.maxPageKids);
+    for (let index = 0; index < kids.length; index += 1) {
       this.walkPages(this.resolve(kids[index]), nextInherited, depth + 1, visited);
     }
   }
@@ -665,12 +873,13 @@ class PdfLiteDocument {
         const toUnicodeRef = font.ToUnicode;
         let toUnicode = null;
         if (toUnicodeRef?.ref) {
-          const cmapObject = this.objects.get(toUnicodeRef.ref);
+          const cmapObject = this.objectFor(toUnicodeRef);
           if (cmapObject?.stream) {
             try {
               const cmapBytes = await this.decodeStream(cmapObject.stream.bytes, cmapObject.value);
               toUnicode = parseToUnicodeCMap(bytesToBinaryString(cmapBytes), this.limits.maxCMapEntries);
             } catch (error) {
+              if (this.signal.aborted || error instanceof PdfLimitError) throw error;
               if (ENABLE_DIAGNOSTICS) {
                 this.warnings.push(`Could not decode ToUnicode map for ${resourceName}: ${error.message}`);
               }
@@ -681,7 +890,7 @@ class PdfLiteDocument {
         const descriptor = this.resolve(font.FontDescriptor) || this.resolve(descendantFont?.FontDescriptor) || null;
         const embeddedFont = await this.loadEmbeddedFont(resourceName, font, descendantFont, descriptor);
         const metrics = buildFontMetrics(font, descendantFont, toUnicode);
-        await installEmbeddedBrowserFont(embeddedFont, metrics, toUnicode, font, descendantFont);
+        await installEmbeddedBrowserFont(this, embeddedFont, metrics, toUnicode, font, descendantFont);
         const embeddedOutlineUsable = Boolean(embeddedFont?.format === "truetype" && embeddedFont.outlineFont &&
           !metrics.isCidFont && embeddedFont.outlineFont.cmap.size);
         const embeddedOutlineExperimental = Boolean(ENABLE_EXPERIMENTAL_OUTLINES && embeddedFont?.outlineFont?.kind === "cff" && !metrics.isCidFont && toUnicode?.size);
@@ -708,6 +917,7 @@ class PdfLiteDocument {
           defaultWidth: metrics.defaultWidth,
           hasExplicitDefaultWidth: metrics.hasExplicitDefaultWidth,
           codeByteWidths: metrics.codeByteWidths,
+          glyphMaps: numericGlyphMaps(toUnicode),
           codeToGlyphName: metrics.codeToGlyphName,
           isCidFont: metrics.isCidFont,
         });
@@ -724,8 +934,29 @@ class PdfLiteDocument {
         visitedForms.set(object.id, depth);
         await collect(this.resolve(object.value.Resources) || resources, depth + 1);
       }
+      for (const ref of Object.values(this.resolve(resources.Pattern) || {})) {
+        const object = this.objectFor(ref);
+        if (object?.value?.PatternType === 1) await collect(object.value.Resources, depth + 1);
+      }
     };
-    for (const page of this.pages) await collect(page.resources, 0);
+    for (const page of this.pages) {
+      await collect(page.resources, 0);
+      for (const { object } of this.annotationAppearances(page)) if (object) await collect(object.value.Resources, 0);
+    }
+  }
+
+  *annotationAppearances(page) {
+    const annotations = this.resolve(page.object.Annots);
+    if (!Array.isArray(annotations)) return;
+    for (const reference of annotations) {
+      const annotation = this.resolve(reference);
+      if (!annotation || (Number(annotation.F) & (1 | 2 | 32))) continue;
+      const normal = this.resolve(annotation.AP)?.N;
+      const states = this.resolve(normal);
+      const appearance = this.objectFor(normal)?.stream ? normal : states?.[annotation.AS];
+      const object = appearance && this.objectFor(appearance);
+      yield { annotation, object: object?.stream && object.value.Subtype === "Form" ? object : null };
+    }
   }
 
   async loadEmbeddedFont(resourceName, font, descendantFont, descriptor) {
@@ -742,7 +973,7 @@ class PdfLiteDocument {
     const embedded = { family, format, loaded: false, error: null, outlineFont: null, bytes: null };
     let bytes;
     try {
-      bytes = await this.decodeStream(object.stream.bytes, object.value);
+      bytes = await this.decodeStream(object.stream.bytes, object.value, this.limits.maxFontBytes);
       this.limit(`Embedded font ${object.id} size`, bytes.byteLength, this.limits.maxFontBytes);
       embedded.bytes = bytes;
       if (format === "truetype") {
@@ -756,6 +987,7 @@ class PdfLiteDocument {
         embedded.error = `Unsupported embedded font format ${format}`;
       }
     } catch (error) {
+      if (this.signal.aborted || error instanceof PdfLimitError) throw error;
       embedded.error = error.message;
       return embedded;
     }
@@ -763,27 +995,33 @@ class PdfLiteDocument {
     return embedded;
   }
 
-  async getPageContentStreams(page) {
+  async getPageContentStreams(page, index) {
     const contents = page.contents;
     const resolvedContents = this.resolve(contents);
     const refs = Array.isArray(contents) ? contents : Array.isArray(resolvedContents) ? resolvedContents : [contents];
     const streams = [];
+    let totalBytes = 0;
     for (const ref of refs) {
-      const object = ref?.ref ? this.objects.get(ref.ref) : Array.from(this.objects.values()).find((candidate) => candidate.value === ref);
+      const object = this.objectFor(ref);
       if (object?.stream) {
-        streams.push(await this.decodeStream(object.stream.bytes, object.value));
+        const stream = await this.decodeStream(object.stream.bytes, object.value, this.limits.maxContentStreamBytes - totalBytes);
+        totalBytes += stream.length;
+        this.limit(`Page ${index + 1} content stream bytes`, totalBytes, this.limits.maxContentStreamBytes);
+        streams.push(stream);
       }
     }
     return streams;
   }
 
-  async decodeStream(bytes, dictionary = {}) {
+  async decodeStream(bytes, dictionary = {}, maxBytes = this.limits.maxDecodedStreamBytes) {
     const cacheKey = dictionary && typeof dictionary === "object" ? dictionary : null;
     const cached = cacheKey ? this.decodedStreamCache.get(cacheKey) : null;
     if (cached) {
-      return cached;
+      const output = await cached;
+      this.limit("Decoded stream size", output.byteLength, maxBytes);
+      return output;
     }
-    const decoded = this.decodeStreamUncached(bytes, dictionary);
+    const decoded = this.decodeStreamUncached(bytes, dictionary, maxBytes);
     if (!cacheKey) {
       return decoded;
     }
@@ -796,31 +1034,34 @@ class PdfLiteDocument {
     }
   }
 
-  async decodeStreamUncached(bytes, dictionary = {}) {
+  async decodeStreamUncached(bytes, dictionary, maxBytes) {
     const filters = normalizeFilters(this.resolve(dictionary.Filter));
+    const limit = Math.min(maxBytes, this.limits.maxDecodedStreamBytes, this.limits.maxDecodedDocumentBytes - this.decodedDocumentBytes);
     let output = bytes;
     for (const filter of filters) {
       this.checkpoint();
       if (filter === "FlateDecode" || filter === "Fl") {
-        output = await inflate(output, this.limits.maxDecodedStreamBytes, this.signal);
+        output = await inflate(output, limit, this.signal);
       } else if (filter === "ASCIIHexDecode" || filter === "AHx") {
-        output = decodeAsciiHex(output, this.limits.maxDecodedStreamBytes);
+        output = decodeAsciiHex(output, limit);
       } else if (filter === "ASCII85Decode" || filter === "A85") {
-        output = decodeAscii85(output, this.limits.maxDecodedStreamBytes);
+        output = decodeAscii85(output, limit);
       } else if (filter === "RunLengthDecode" || filter === "RL") {
-        output = decodeRunLength(output, this.limits.maxDecodedStreamBytes);
+        output = decodeRunLength(output, limit);
       } else {
         throw new Error(`Unsupported stream filter ${filter}`);
       }
-      this.limit("Decoded stream size", output.byteLength, this.limits.maxDecodedStreamBytes);
     }
+    this.limit("Decoded stream size", output.byteLength, limit);
     this.decodedDocumentBytes += output.byteLength;
     this.limit("Decoded document stream bytes", this.decodedDocumentBytes, this.limits.maxDecodedDocumentBytes);
     return output;
   }
 
   objectFor(value) {
-    return value?.ref ? this.objects.get(value.ref) : Array.from(this.objects.values()).find((object) => object.value === value);
+    if (value?.ref === undefined) return null;
+    const object = this.objects.get(value.ref);
+    return object?.generation === value.generation ? object : null;
   }
 
   resolve(value, depth = 0) {
@@ -828,7 +1069,7 @@ class PdfLiteDocument {
       return value;
     }
     if (value?.ref) {
-      return this.resolve(this.objects.get(value.ref)?.value, depth + 1);
+      return this.resolve(this.objectFor(value)?.value, depth + 1);
     }
     return value;
   }
@@ -852,14 +1093,18 @@ class ContentRenderer {
     this.activeMaskKey = null;
     this.nonIsolatedGroupDepth = 0;
     this.fontMode = metrics.fontMode || "stable";
-    this.signal = metrics.signal || pdf.signal || null;
+    this.signal = metrics.signal ? AbortSignal.any([metrics.signal, pdf.signal]) : pdf.signal;
+    this.work = metrics.work || { operators: 0, tokens: 0, patternPixels: 0, colorFunctions: 0 };
     this.stack = [];
     this.state = this.defaultState();
-    this.unsupportedOperators = ENABLE_DIAGNOSTICS ? new Map() : null;
+    this.unsupportedOperators = new Map();
     this.resources = page.resources || {};
     this.resourceStack = [];
-    this.xObjectDepth = 0;
+    this.activeForms = metrics.activeForms || new Set();
+    this.patternBase = [1, 0, 0, 1, 0, 0];
+    this.resetPath();
     this.glyphWidths = new Map();
+    this.patternMatrices = new WeakMap();
   }
 
   defaultState() {
@@ -879,8 +1124,6 @@ class ContentRenderer {
       miterLimit: 10,
       lineCap: "butt",
       lineJoin: "miter",
-      currentPoint: null,
-      currentSubpathStart: null,
       fontName: null,
       fontSize: 10,
       charSpacing: 0,
@@ -896,45 +1139,59 @@ class ContentRenderer {
 
   async interpret(content) {
     assertNotAborted(this.signal);
-    const tokens = typeof content === "string" ? tokenizeContent(content, this.pdf.limits.maxContentTokens) : content;
+    const tokens = typeof content === "string" ? tokenizeContent(content, this.pdf.limits) : content;
     const operands = [];
-    let operators = 0;
     for (const token of tokens) {
       assertNotAborted(this.signal);
-      if (token.type !== "operator") {
+      if (++this.work.tokens % 4096 === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assertNotAborted(this.signal);
+      }
+      if (token.type === "value") {
         operands.push(token.value);
         if (operands.length > this.pdf.limits.maxOperands) {
           throw new Error(`PDF limit exceeded: content operands > ${this.pdf.limits.maxOperands}`);
         }
         continue;
       }
-      operators += 1;
-      if (operators > this.pdf.limits.maxContentOperators) {
-        throw new Error(`PDF limit exceeded: content operators > ${this.pdf.limits.maxContentOperators}`);
-      }
-      await this.applyOperator(token.value, operands.splice(0));
+      this.chargeOperator();
+      const task = token.type === "image" ? this.paintInlineImage(token.value) : this.applyOperator(token.value, operands);
+      if (task) await task;
+      operands.length = 0;
     }
   }
 
-  async applyOperator(operator, operands) {
+  chargeOperator() {
+    if (++this.work.operators > this.pdf.limits.maxContentOperators) {
+      throw new PdfLimitError(`PDF limit exceeded: content operators > ${this.pdf.limits.maxContentOperators}`);
+    }
+  }
+
+  applyOperator(operator, operands) {
     switch (operator) {
       case "q":
         if (this.stack.length >= this.pdf.limits.maxGraphicsStackDepth) {
-          this.unsupported("q/StackDepth");
-          break;
+          this.pdf.limit("Graphics stack depth", this.stack.length + 1, this.pdf.limits.maxGraphicsStackDepth);
         }
-        this.stack.push(structuredClone(this.state));
+        this.stack.push({ ...this.state });
         this.context.save();
         break;
       case "Q":
-        this.state = this.stack.pop() || this.defaultState();
-        this.context.restore();
+        if (this.stack.length) {
+          const { textMatrix, lineMatrix } = this.state;
+          this.state = this.stack.pop();
+          this.state.textMatrix = textMatrix;
+          this.state.lineMatrix = lineMatrix;
+          this.context.restore();
+        } else {
+          this.unsupported("Q/Unbalanced");
+        }
         break;
       case "cm":
         this.state.ctm = multiplyMatrix(this.state.ctm, operands.slice(-6).map(Number));
         break;
       case "w":
-        this.state.lineWidth = Number(operands.at(-1)) || 1;
+        this.state.lineWidth = Math.max(0, Number(operands.at(-1)) || 0);
         break;
       case "M":
         this.state.miterLimit = Number(operands.at(-1)) || 10;
@@ -975,18 +1232,15 @@ class ContentRenderer {
         break;
       case "sc":
       case "scn":
-        this.state.fill = colorFromColorSpace(this.colorSpace(this.state.fillColorSpace), operands);
-        break;
+        return this.setColor("fill", operands);
       case "SC":
       case "SCN":
-        this.state.stroke = colorFromColorSpace(this.colorSpace(this.state.strokeColorSpace), operands);
-        break;
+        return this.setColor("stroke", operands);
       case "gs":
         this.applyGraphicsState(operands.at(-1));
         break;
       case "sh":
-        await this.paintShading(operands.at(-1));
-        break;
+        return this.paintShading(operands.at(-1));
       case "BX":
       case "EX":
         break;
@@ -1035,27 +1289,26 @@ class ContentRenderer {
         this.state.lineMatrix = this.state.textMatrix.slice();
         break;
       case "T*":
-        this.moveText(0, -this.state.leading || -this.state.fontSize * 1.2);
+        this.moveText(0, -this.state.leading);
         break;
       case "Tj":
         this.showText(operands.at(-1));
         break;
       case "'":
-        this.moveText(0, -this.state.leading || -this.state.fontSize * 1.2);
+        this.moveText(0, -this.state.leading);
         this.showText(operands.at(-1));
         break;
       case "\"":
         this.state.wordSpacing = Number(operands[0]) || 0;
         this.state.charSpacing = Number(operands[1]) || 0;
-        this.moveText(0, -this.state.leading || -this.state.fontSize * 1.2);
+        this.moveText(0, -this.state.leading);
         this.showText(operands.at(-1));
         break;
       case "TJ":
         this.showTextArray(operands.at(-1));
         break;
       case "Do":
-        await this.paintXObject(operands.at(-1));
-        break;
+        return this.paintXObject(operands.at(-1));
       case "m":
         this.pathMove(operands);
         break;
@@ -1075,20 +1328,20 @@ class ContentRenderer {
         this.pathRect(operands);
         break;
       case "h":
-        this.context.closePath();
-        this.state.currentPoint = this.state.currentSubpathStart;
+        this.path.closePath();
+        this.currentPoint = this.currentSubpathStart;
         break;
       case "W":
-        this.clip("nonzero");
+        this.pendingClip = "nonzero";
         break;
       case "W*":
-        this.clip("evenodd");
+        this.pendingClip = "evenodd";
         break;
       case "S":
         this.stroke();
         break;
       case "s":
-        this.context.closePath();
+        this.path.closePath();
         this.stroke();
         break;
       case "f":
@@ -1107,19 +1360,17 @@ class ContentRenderer {
         this.stroke();
         break;
       case "b":
-        this.context.closePath();
+        this.path.closePath();
         this.fill("nonzero", false);
         this.stroke();
         break;
       case "b*":
-        this.context.closePath();
+        this.path.closePath();
         this.fill("evenodd", false);
         this.stroke();
         break;
       case "n":
-        this.context.beginPath();
-        this.state.currentPoint = null;
-        this.state.currentSubpathStart = null;
+        this.endPath();
         break;
       case "BDC":
       case "BMC":
@@ -1343,6 +1594,16 @@ class ContentRenderer {
     return this.pdf.resolve(colorSpaces[name]) || name;
   }
 
+  setColor(channel, operands) {
+    const space = this.colorSpace(this.state[`${channel}ColorSpace`]);
+    if ((Array.isArray(space) ? space[0] : space) === "Pattern") {
+      return this.setPattern(channel, operands);
+    }
+    const color = colorFromColorSpace(space, operands);
+    if (color === null) this.unsupported("sc/ColorSpace");
+    this.state[channel] = color ?? "#000";
+  }
+
   async paintShading(name) {
     if (this.nonIsolatedGroupDepth && this.activeMaskKey) {
       this.unsupported("sh/NonIsolatedSoftMask");
@@ -1357,8 +1618,14 @@ class ContentRenderer {
 
   async paintShadingContent(name) {
     const shading = this.pdf.resolve(this.pdf.resolve(this.resources?.Shading)?.[name]);
-    if (!shading || shading.ShadingType !== 2 || !Array.isArray(shading.Coords) ||
-        shading.Coords.length !== 4 || !shading.Coords.every(Number.isFinite)) {
+    await this.drawShading(shading);
+  }
+
+  async drawShading(shading) {
+    const radial = shading?.ShadingType === 3;
+    const coordinates = this.pdf.resolve(shading?.Coords);
+    if (!shading || ![2, 3].includes(shading.ShadingType) || !Array.isArray(coordinates) ||
+        coordinates.length !== (radial ? 6 : 4) || !coordinates.every(Number.isFinite)) {
       this.unsupported("sh/ShadingType");
       return;
     }
@@ -1367,22 +1634,22 @@ class ContentRenderer {
       this.unsupported("sh/ColorSpace");
       return;
     }
-    if (shading.Extend?.[0] !== true || shading.Extend?.[1] !== true) {
-      this.unsupported("sh/Extend");
-      return;
-    }
-    const evaluate = await pdfColorFunction(this.pdf, shading.Function);
+    const extend = this.pdf.resolve(shading.Extend) ?? [false, false];
+    const evaluate = await pdfColorFunction(this.pdf, shading.Function, () => {
+      this.pdf.limit("Render color function nodes", ++this.work.colorFunctions, this.pdf.limits.maxColorFunctionNodes);
+      assertNotAborted(this.signal);
+    });
     if (!evaluate) {
       this.unsupported("sh/Function");
       return;
     }
-    const [x0, y0] = this.point(shading.Coords[0], shading.Coords[1]);
-    const [x1, y1] = this.point(shading.Coords[2], shading.Coords[3]);
-    if (x0 === x1 && y0 === y1) {
+    if (radial ? coordinates[2] < 0 || coordinates[5] < 0 ||
+      coordinates[0] === coordinates[3] && coordinates[1] === coordinates[4] && coordinates[2] === coordinates[5] :
+      coordinates[0] === coordinates[2] && coordinates[1] === coordinates[3]) {
       this.unsupported("sh/Coords");
       return;
     }
-    const gradient = this.context.createLinearGradient(x0, y0, x1, y1);
+    const gradient = radial ? this.context.createRadialGradient(...coordinates) : this.context.createLinearGradient(...coordinates);
     const domain = shading.Domain || [0, 1];
     if (domain.length !== 2 || !domain.every(Number.isFinite) || domain[0] >= domain[1]) {
       this.unsupported("sh/Domain");
@@ -1395,23 +1662,137 @@ class ContentRenderer {
       const components = evaluate(low + (high - low) * fraction);
       gradient.addColorStop(fraction, colorFromColorSpace(colorSpace, components));
     }
-    this.context.save();
-    const box = numericArray(this.pdf.resolve(shading.BBox));
-    if (box?.length === 4) {
-      const path = new Path2D();
-      const corners = [[box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]];
-      corners.forEach(([x, y], index) => {
-        const [px, py] = this.point(x, y);
-        if (index === 0) path.moveTo(px, py);
-        else path.lineTo(px, py);
-      });
-      path.closePath();
-      this.context.clip(path);
+    const matrix = new DOMMatrix(this.canvasMatrix()), inverse = matrix.inverse();
+    if (!Number.isFinite(inverse.a)) return;
+    const width = this.pageWidth * this.scale, height = this.pageHeight * this.scale;
+    let polygon = [[0, 0], [width, 0], [width, height], [0, height]].map(([x, y]) =>
+      inverse.transformPoint({ x, y }));
+    let outer = null, inner = null;
+    if (!radial) {
+      const [x0, y0, x1, y1] = coordinates;
+      const dx = x1 - x0, dy = y1 - y0;
+      if (!extend[0]) polygon = clipPolygon(polygon, (point) => (point.x - x0) * dx + (point.y - y0) * dy);
+      if (!extend[1]) polygon = clipPolygon(polygon, (point) => (x1 - point.x) * dx + (y1 - point.y) * dy);
+    } else if (!extend[0] || !extend[1]) {
+      const start = coordinates.slice(0, 3), end = coordinates.slice(3);
+      const ascending = end[2] >= start[2];
+      const small = ascending ? start : end, large = ascending ? end : start;
+      if (Math.hypot(small[0] - large[0], small[1] - large[1]) > large[2] - small[2]) {
+        this.unsupported("sh/RadialNonNestedExtend");
+        return;
+      }
+      if (!extend[ascending ? 1 : 0]) outer = large;
+      if (!extend[ascending ? 0 : 1] && small[2] > 0) inner = small;
     }
-    this.context.fillStyle = gradient;
-    this.context.globalAlpha = this.state.fillAlpha;
-    this.context.fillRect(0, 0, this.pageWidth * this.scale, this.pageHeight * this.scale);
-    this.context.restore();
+    if (!polygon.length) return;
+    const coverage = new Path2D();
+    polygon.forEach(({ x, y }, index) => index ? coverage.lineTo(x, y) : coverage.moveTo(x, y));
+    coverage.closePath();
+    this.context.save();
+    try {
+      this.context.transform(matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f);
+      if (outer) {
+        const path = new Path2D();
+        path.arc(...outer, 0, 2 * Math.PI);
+        this.context.clip(path);
+      }
+      if (inner) {
+        const path = new Path2D(coverage);
+        path.moveTo(inner[0] + inner[2], inner[1]);
+        path.arc(...inner, 0, 2 * Math.PI);
+        this.context.clip(path, "evenodd");
+      }
+      const box = orderedBox(numericArray(this.pdf.resolve(shading.BBox)));
+      if (box) {
+        const path = new Path2D();
+        path.rect(box[0], box[1], box[2] - box[0], box[3] - box[1]);
+        this.context.clip(path);
+      }
+      this.context.fillStyle = gradient;
+      this.context.globalAlpha = this.state.fillAlpha;
+      this.context.fill(coverage);
+    } finally {
+      this.context.restore();
+    }
+  }
+
+  async setPattern(channel, operands) {
+    const reference = this.pdf.resolve(this.resources?.Pattern)?.[operands.at(-1)];
+    const pattern = this.pdf.objectFor(reference);
+    const dictionary = this.pdf.resolve(reference);
+    const box = orderedBox(numericArray(this.pdf.resolve(dictionary?.BBox)));
+    const xStep = positiveNumber(Math.abs(dictionary?.XStep)), yStep = positiveNumber(Math.abs(dictionary?.YStep));
+    const matrix = numericArray(this.pdf.resolve(dictionary?.Matrix)) || [1, 0, 0, 1, 0, 0];
+    if (dictionary?.PatternType === 2 && matrix.length === 6) {
+      await this.setShadingPattern(channel, dictionary, matrix);
+      return;
+    }
+    const uncolored = dictionary?.PaintType === 2;
+    const space = this.colorSpace(this.state[`${channel}ColorSpace`]);
+    const base = uncolored ? colorFromColorSpace(Array.isArray(space) ? space[1] : null, operands) : "#000";
+    if (!pattern?.stream || dictionary.PatternType !== 1 || ![1, 2].includes(dictionary.PaintType) || !base || !box ||
+        !xStep || !yStep || matrix.length !== 6 || box[2] - box[0] > xStep || box[3] - box[1] > yStep) {
+      this.unsupported("scn/Pattern");
+      this.state[channel] = "transparent";
+      return;
+    }
+    const pageMatrix = new DOMMatrix([...this.pageVector(1, 0), ...this.pageVector(0, 1), ...this.pagePoint(0, 0)]);
+    const toPage = pageMatrix.multiply(new DOMMatrix(multiplyMatrix(this.patternBase, matrix)));
+    const density = Math.max(1, Math.hypot(toPage.a, toPage.b), Math.hypot(toPage.c, toPage.d)) * this.pixelRatio;
+    const width = Math.ceil(xStep * density), height = Math.ceil(yStep * density);
+    this.pdf.limit("Pattern canvas dimension", Math.max(width, height), this.pdf.limits.maxPageDimensionPx);
+    this.pdf.limit("Pattern tile pixels", width * height, this.pdf.limits.maxTransparencyPixels);
+    this.work.patternPixels += width * height;
+    this.pdf.limit("Render pattern pixels", this.work.patternPixels, this.pdf.limits.maxRenderPatternPixels);
+    this.pdf.limit("Active transparency pixels", this.transparencyBudget.pixels + width * height, this.pdf.limits.maxActiveTransparencyPixels);
+    const canvas = createCanvas(width, height);
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Could not allocate PDF pattern canvas context.");
+    context.setTransform(width / xStep, 0, 0, height / yStep, 0, 0);
+    const renderer = new ContentRenderer(this.pdf, this.page, context, {
+      scale: 1, width: xStep, height: yStep, originX: box[0], originY: box[1],
+      pixelRatio: 1, signal: this.signal, work: this.work, activeForms: this.activeForms, transparencyBudget: this.transparencyBudget,
+    });
+    renderer.unsupportedOperators = this.unsupportedOperators;
+    renderer.resources = this.resources;
+    renderer.state.fill = renderer.state.stroke = base;
+    this.transparencyBudget.pixels += width * height;
+    try {
+      await renderer.paintFormXObject(pattern);
+      const style = this.context.createPattern(canvas, "repeat");
+      if (!style) throw new Error("Could not create PDF canvas pattern.");
+      const transform = toPage.translate(box[0], box[1] + yStep).scale(xStep / width, -yStep / height);
+      style.setTransform(transform);
+      this.patternMatrices.set(style, transform);
+      this.state[channel] = style;
+    } finally {
+      this.transparencyBudget.pixels -= width * height;
+    }
+  }
+
+  async setShadingPattern(channel, dictionary, matrix) {
+    const layer = this.transparencyLayer();
+    this.work.patternPixels += layer.canvas.width * layer.canvas.height;
+    try {
+      this.pdf.limit("Render pattern pixels", this.work.patternPixels, this.pdf.limits.maxRenderPatternPixels);
+      const renderer = new ContentRenderer(this.pdf, this.page, layer.context, {
+        scale: this.scale, width: this.pageWidth, height: this.pageHeight, boxWidth: this.pageBoxWidth,
+        boxHeight: this.pageBoxHeight, rotation: this.rotation, originX: this.originX, originY: this.originY,
+        pixelRatio: this.pixelRatio, signal: this.signal, work: this.work, activeForms: this.activeForms,
+      });
+      renderer.unsupportedOperators = this.unsupportedOperators;
+      renderer.state.ctm = multiplyMatrix(this.patternBase, matrix);
+      if (dictionary.ExtGState) this.unsupported("scn/ShadingPatternExtGState");
+      await renderer.drawShading(this.pdf.resolve(dictionary.Shading));
+      const pattern = this.context.createPattern(layer.canvas, "no-repeat");
+      if (!pattern) throw new Error("Could not create PDF shading pattern.");
+      const transform = new DOMMatrix([1 / this.pixelRatio, 0, 0, 1 / this.pixelRatio, 0, 0]);
+      pattern.setTransform(transform);
+      this.patternMatrices.set(pattern, transform);
+      this.state[channel] = pattern;
+    } finally {
+      layer.release();
+    }
   }
 
   applyGraphicsState(name) {
@@ -1493,18 +1874,42 @@ class ContentRenderer {
     this.unsupported(`Do/${dictionary.Subtype || "unknown"}`);
   }
 
-  async paintFormXObject(object) {
-    if (this.xObjectDepth >= this.pdf.limits.maxFormXObjectDepth) {
-      this.unsupported("Do/FormDepth");
+  async paintInlineImage(object) {
+    if (!ENABLE_IMAGES) {
+      this.unsupported("BI/ImageDisabled");
       return;
     }
+    const paint = () => paintImageXObject(this, object, true);
+    if (this.state.softMask && this.activeMaskKey !== softMaskKey(this.state.softMask)) {
+      await this.paintIsolated(paint, this.state.softMask);
+    } else {
+      await paint();
+    }
+  }
+
+  async paintFormXObject(object) {
+    if (this.activeForms.has(object)) {
+      this.unsupported("Do/FormCycle");
+      return;
+    }
+    this.pdf.limit("Form XObject depth", this.activeForms.size + 1, this.pdf.limits.maxFormXObjectDepth);
+    this.activeForms.add(object);
+    try {
+      await this.paintForm(object);
+    } finally {
+      this.activeForms.delete(object);
+    }
+  }
+
+  async paintForm(object) {
     const dictionary = object.value;
     let tokens = this.pdf.cachedTokens(dictionary);
     if (!tokens) {
       let stream;
       try {
-        stream = await this.pdf.decodeStream(object.stream.bytes, dictionary);
+        stream = await this.pdf.decodeStream(object.stream.bytes, dictionary, this.pdf.limits.maxContentStreamBytes);
       } catch (error) {
+        if (this.signal.aborted || error instanceof PdfLimitError) throw error;
         this.unsupported("Do/FormFilter");
         return;
       }
@@ -1535,12 +1940,17 @@ class ContentRenderer {
   async paintFormContent(dictionary, tokens) {
     this.context.save();
     this.resourceStack.push(this.resources);
-    const previousState = structuredClone(this.state);
-    this.xObjectDepth += 1;
+    const previousState = { ...this.state };
+    const previousPath = [this.path, this.pendingClip, this.currentPoint, this.currentSubpathStart];
+    const previousStack = this.stack;
+    const previousPatternBase = this.patternBase;
+    this.stack = [];
+    this.resetPath();
     try {
       this.resources = this.pdf.resolve(dictionary.Resources) || this.resources;
       const matrix = numericArray(this.pdf.resolve(dictionary.Matrix));
       if (matrix) this.state.ctm = multiplyMatrix(this.state.ctm, matrix);
+      this.patternBase = this.state.ctm;
       const box = numericArray(this.pdf.resolve(dictionary.BBox));
       if (box?.length === 4) {
         const path = new Path2D();
@@ -1555,9 +1965,12 @@ class ContentRenderer {
       }
       await this.interpret(tokens);
     } finally {
+      this.clearStack();
+      this.stack = previousStack;
+      this.patternBase = previousPatternBase;
+      [this.path, this.pendingClip, this.currentPoint, this.currentSubpathStart] = previousPath;
       this.state = previousState;
       this.resources = this.resourceStack.pop();
-      this.xObjectDepth -= 1;
       this.context.restore();
     }
   }
@@ -1569,13 +1982,16 @@ class ContentRenderer {
     this.pdf.limit("Transparency layer pixels", pixels, this.pdf.limits.maxTransparencyPixels);
     this.pdf.limit("Active transparency pixels", this.transparencyBudget.pixels + pixels,
       this.pdf.limits.maxActiveTransparencyPixels);
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
+    const canvas = createCanvas(width, height);
     const context = canvas.getContext("2d", { willReadFrequently: true });
+    if (!context) throw new Error("Could not allocate PDF transparency canvas context.");
     context.setTransform(this.pixelRatio, 0, 0, this.pixelRatio, 0, 0);
     this.transparencyBudget.pixels += pixels;
-    return { canvas, context, release: () => { this.transparencyBudget.pixels -= pixels; } };
+    return { canvas, context, release: () => {
+      this.transparencyBudget.pixels -= pixels;
+      canvas.width = 0;
+      canvas.height = 0;
+    } };
   }
 
   async paintIsolated(draw, mask) {
@@ -1615,9 +2031,9 @@ class ContentRenderer {
         scale: this.scale, width: this.pageWidth, height: this.pageHeight, boxWidth: this.pageBoxWidth,
         boxHeight: this.pageBoxHeight, rotation: this.rotation, originX: this.originX, originY: this.originY,
         pixelRatio: this.pixelRatio, fontMode: this.fontMode, signal: this.signal,
-        transparencyBudget: this.transparencyBudget,
+        transparencyBudget: this.transparencyBudget, work: this.work, activeForms: this.activeForms,
       });
-      renderer.state = structuredClone(this.state);
+      renderer.state = { ...this.state };
       renderer.state.ctm = mask.ctm;
       renderer.state.softMask = null;
       renderer.state.blendMode = "Normal";
@@ -1646,9 +2062,6 @@ class ContentRenderer {
   }
 
   unsupported(operator) {
-    if (!ENABLE_DIAGNOSTICS) {
-      return;
-    }
     this.unsupportedOperators.set(operator, (this.unsupportedOperators.get(operator) || 0) + 1);
   }
 
@@ -1658,41 +2071,72 @@ class ContentRenderer {
     }
   }
 
+  async paintAnnotations() {
+    for (const { annotation, object } of this.pdf.annotationAppearances(this.page)) {
+      assertNotAborted(this.signal);
+      this.chargeOperator();
+      if (!object) {
+        if (annotation.AP || annotation.Subtype === "Widget") this.unsupported("Annot/NoAppearance");
+        continue;
+      }
+      const rect = orderedBox(numericArray(this.pdf.resolve(annotation.Rect)));
+      const box = orderedBox(numericArray(this.pdf.resolve(object.value.BBox)));
+      const matrix = numericArray(this.pdf.resolve(object.value.Matrix)) || [1, 0, 0, 1, 0, 0];
+      if (!rect || !box || matrix.length !== 6) {
+        this.unsupported("Annot/AppearanceGeometry");
+        continue;
+      }
+      const corners = [[box[0], box[1]], [box[0], box[3]], [box[2], box[1]], [box[2], box[3]]]
+        .map(([x, y]) => transformPoint(matrix, x, y));
+      const xs = corners.map((corner) => corner[0]);
+      const ys = corners.map((corner) => corner[1]);
+      const x = Math.min(...xs), y = Math.min(...ys);
+      const width = Math.max(...xs) - x, height = Math.max(...ys) - y;
+      if (!(width > 0 && height > 0)) {
+        this.unsupported("Annot/AppearanceGeometry");
+        continue;
+      }
+      this.state = this.defaultState();
+      this.resetPath();
+      const sx = (rect[2] - rect[0]) / width, sy = (rect[3] - rect[1]) / height;
+      this.state.ctm = [sx, 0, 0, sy, rect[0] - x * sx, rect[1] - y * sy];
+      await this.paintFormXObject(object);
+    }
+  }
+
   pathMove(operands) {
     const [x, y] = this.point(operands[0], operands[1]);
-    this.context.moveTo(x, y);
-    const point = [Number(operands[0]) || 0, Number(operands[1]) || 0];
-    this.state.currentPoint = point;
-    this.state.currentSubpathStart = point;
+    this.path.moveTo(x, y);
+    this.currentPoint = this.currentSubpathStart = [x, y];
   }
 
   pathLine(operands) {
     const [x, y] = this.point(operands[0], operands[1]);
-    this.context.lineTo(x, y);
-    this.state.currentPoint = [Number(operands[0]) || 0, Number(operands[1]) || 0];
+    this.path.lineTo(x, y);
+    this.currentPoint = [x, y];
   }
 
   pathCurve(operands) {
     const [x1, y1] = this.point(operands[0], operands[1]);
     const [x2, y2] = this.point(operands[2], operands[3]);
     const [x3, y3] = this.point(operands[4], operands[5]);
-    this.context.bezierCurveTo(x1, y1, x2, y2, x3, y3);
-    this.state.currentPoint = [Number(operands[4]) || 0, Number(operands[5]) || 0];
+    this.path.bezierCurveTo(x1, y1, x2, y2, x3, y3);
+    this.currentPoint = [x3, y3];
   }
 
   pathCurveFromCurrent(operands) {
-    const [x1, y1] = this.point(...(this.state.currentPoint || [0, 0]));
+    const [x1, y1] = this.currentPoint || this.point(0, 0);
     const [x2, y2] = this.point(operands[0], operands[1]);
     const [x3, y3] = this.point(operands[2], operands[3]);
-    this.context.bezierCurveTo(x1, y1, x2, y2, x3, y3);
-    this.state.currentPoint = [Number(operands[2]) || 0, Number(operands[3]) || 0];
+    this.path.bezierCurveTo(x1, y1, x2, y2, x3, y3);
+    this.currentPoint = [x3, y3];
   }
 
   pathCurveToFinalPoint(operands) {
     const [x1, y1] = this.point(operands[0], operands[1]);
     const [x2, y2] = this.point(operands[2], operands[3]);
-    this.context.bezierCurveTo(x1, y1, x2, y2, x2, y2);
-    this.state.currentPoint = [Number(operands[2]) || 0, Number(operands[3]) || 0];
+    this.path.bezierCurveTo(x1, y1, x2, y2, x2, y2);
+    this.currentPoint = [x2, y2];
   }
 
   pathRect(operands) {
@@ -1704,12 +2148,12 @@ class ContentRenderer {
     const [x2, y2] = this.point(x + width, y);
     const [x3, y3] = this.point(x + width, y + height);
     const [x4, y4] = this.point(x, y + height);
-    this.context.moveTo(x1, y1);
-    this.context.lineTo(x2, y2);
-    this.context.lineTo(x3, y3);
-    this.context.lineTo(x4, y4);
-    this.context.closePath();
-    this.state.currentPoint = null;
+    this.path.moveTo(x1, y1);
+    this.path.lineTo(x2, y2);
+    this.path.lineTo(x3, y3);
+    this.path.lineTo(x4, y4);
+    this.path.closePath();
+    this.currentPoint = this.currentSubpathStart = [x1, y1];
   }
 
   point(x, y) {
@@ -1745,8 +2189,26 @@ class ContentRenderer {
     return [x * this.scale, -y * this.scale];
   }
 
-  clip(rule) {
-    this.context.clip(rule);
+  resetPath() {
+    this.path = new Path2D();
+    this.pendingClip = this.currentPoint = this.currentSubpathStart = null;
+  }
+
+  endPath() {
+    if (this.pendingClip) this.context.clip(this.path, this.pendingClip);
+    this.resetPath();
+  }
+
+  clearStack() {
+    while (this.stack.length) {
+      this.context.restore();
+      this.stack.pop();
+    }
+  }
+
+  canvasMatrix() {
+    const [a, b, c, d, x, y] = this.state.ctm;
+    return [...this.pageVector(a, b), ...this.pageVector(c, d), ...this.pagePoint(x, y)];
   }
 
   stroke() {
@@ -1754,17 +2216,37 @@ class ContentRenderer {
     this.context.save();
     this.context.strokeStyle = this.state.stroke;
     this.context.globalAlpha = this.state.strokeAlpha;
-    this.context.lineWidth = this.state.lineWidth * this.scale;
+    const coefficients = this.canvasMatrix();
+    const [a, b, c, d] = coefficients;
+    const squared = a * a + b * b;
+    const uniform = squared > 0 && Number.isFinite(squared) &&
+      Math.abs(squared - c * c - d * d) <= squared * 1e-12 && Math.abs(a * c + b * d) <= squared * 1e-12;
+    const matrix = !uniform && this.state.lineWidth > 0 ? new DOMMatrix(coefficients) : null;
+    const inverse = matrix?.inverse();
+    const transformed = Number.isFinite(inverse?.a);
+    const path = transformed ? new Path2D() : this.path;
+    if (transformed) {
+      path.addPath(this.path, inverse);
+      this.context.transform(matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f);
+    }
+    this.context.lineWidth = this.state.lineWidth > 0 && (uniform || transformed) ?
+      this.state.lineWidth * (uniform ? Math.sqrt(squared) : 1) : 1 / this.pixelRatio;
     this.context.miterLimit = this.state.miterLimit;
     this.context.lineCap = this.state.lineCap;
     this.context.lineJoin = this.state.lineJoin;
-    this.context.setLineDash(this.state.lineDash.map((value) => value * this.scale));
-    this.context.lineDashOffset = this.state.lineDashOffset * this.scale;
-    this.context.stroke();
+    const dashScale = transformed ? 1 : Math.hypot(a, b);
+    this.context.setLineDash(this.state.lineDash.map((value) => value * dashScale));
+    this.context.lineDashOffset = this.state.lineDashOffset * dashScale;
+    const pattern = this.state.stroke;
+    const patternMatrix = transformed ? this.patternMatrices.get(pattern) : null;
+    if (patternMatrix) pattern.setTransform(inverse.multiply(patternMatrix));
+    try {
+      this.context.stroke(path);
+    } finally {
+      if (patternMatrix) pattern.setTransform(patternMatrix);
+    }
     this.context.restore();
-    this.context.beginPath();
-    this.state.currentPoint = null;
-    this.state.currentSubpathStart = null;
+    this.endPath();
   }
 
   fill(rule = "nonzero", clearPath = true) {
@@ -1772,28 +2254,43 @@ class ContentRenderer {
     this.context.save();
     this.context.fillStyle = this.state.fill;
     this.context.globalAlpha = this.state.fillAlpha;
-    this.context.fill(rule);
+    this.context.fill(this.path, rule);
     this.context.restore();
     if (clearPath) {
-      this.context.beginPath();
-      this.state.currentPoint = null;
-      this.state.currentSubpathStart = null;
+      this.endPath();
     }
   }
 }
 
-async function paintImageXObject(renderer, object) {
+async function paintImageXObject(renderer, object, inline = false) {
   const filters = normalizeFilters(renderer.pdf.resolve(object.value.Filter));
   try {
     if (!validateImageBudget(renderer, object.value)) {
       renderer.unsupported("Do/ImageLimit");
       return;
     }
-    if (await paintCachedImage(renderer, object, filters)) {
+    if (object.value.ImageMask) {
+      await paintStencilImage(renderer, object);
+      return;
+    }
+    const colorSpace = renderer.pdf.resolve(object.value.ColorSpace);
+    const scopedColor = typeof colorSpace === "string" && !["DeviceGray", "DeviceRGB", "DeviceCMYK"].includes(colorSpace);
+    if (inline || scopedColor) {
+      const result = await imageBitmapForXObject(renderer, object, filters);
+      if (result) {
+        try {
+          drawUnitImage(renderer, result.bitmap, { smoothing: result.smoothing });
+        } finally {
+          result.bitmap.close();
+        }
+        return;
+      }
+    } else if (await paintCachedImage(renderer, object, filters)) {
       return;
     }
     renderer.unsupported(`Do/Image/${filters.join("+") || "raw"}`);
   } catch (error) {
+    if (renderer.signal.aborted || error instanceof PdfLimitError) throw error;
     renderer.unsupported("Do/ImageDecode");
   }
 }
@@ -1848,8 +2345,10 @@ function evictImage(pdf, entry) {
 
 async function imageBitmapForXObject(renderer, object, filters) {
   if (filters.length === 1 && ["DCTDecode", "DCT"].includes(filters[0])) {
-    const bitmap = await createImageBitmap(new Blob([object.stream.bytes], { type: "image/jpeg" }));
-    if (!object.value.SMask) return { bitmap, smoothing: true };
+    const colorSpace = renderer.pdf.resolveImageColorSpace(object.value.ColorSpace, renderer.resources);
+    if (Array.isArray(colorSpace) && colorSpace[0] === "ICCBased") renderer.unsupported("Do/JpegICCProfile");
+    const bitmap = await decodeJpeg(renderer, object);
+    if (!object.value.SMask) return { bitmap, smoothing: renderer.pdf.resolve(object.value.Interpolate) === true };
     try {
       const width = Number(renderer.pdf.resolve(object.value.Width));
       const height = Number(renderer.pdf.resolve(object.value.Height));
@@ -1858,14 +2357,12 @@ async function imageBitmapForXObject(renderer, object, filters) {
         renderer.unsupported("Do/ImageSoftMask");
         return null;
       }
-      const canvas = document.createElement("canvas");
-      canvas.width = width;
-      canvas.height = height;
+      const canvas = createCanvas(width, height);
       const context = canvas.getContext("2d", { willReadFrequently: true });
       context.drawImage(bitmap, 0, 0, width, height);
       const pixels = context.getImageData(0, 0, width, height);
       for (let index = 0; index < alpha.length; index += 1) pixels.data[index * 4 + 3] = alpha[index];
-      return { bitmap: await createImageBitmap(pixels), smoothing: true };
+      return { bitmap: await createImageBitmap(pixels), smoothing: renderer.pdf.resolve(object.value.Interpolate) === true };
     } finally {
       bitmap.close();
     }
@@ -1875,11 +2372,69 @@ async function imageBitmapForXObject(renderer, object, filters) {
     if (imageData) {
       return {
         bitmap: await createImageBitmap(imageData),
-        smoothing: !isIndexedColorSpace(renderer.pdf.resolve(object.value.ColorSpace)),
+        smoothing: renderer.pdf.resolve(object.value.Interpolate) === true,
       };
     }
   }
   return null;
+}
+
+async function decodeJpeg(renderer, object) {
+  const { bytes } = object.stream;
+  if (bytes[0] !== 255 || bytes[1] !== 216) throw new Error("Missing JPEG start marker");
+  for (let offset = 2; offset + 4 < bytes.length;) {
+    if (bytes[offset++] !== 255) break;
+    while (bytes[offset] === 255) offset++;
+    const marker = bytes[offset++];
+    const length = (bytes[offset] << 8) | bytes[offset + 1];
+    if (length < 2 || offset + length > bytes.length) break;
+    if (marker >= 192 && marker <= 207 && ![196, 200, 204].includes(marker)) {
+      if (length < 8) break;
+      const height = (bytes[offset + 3] << 8) | bytes[offset + 4];
+      const width = (bytes[offset + 5] << 8) | bytes[offset + 6];
+      if (width !== renderer.pdf.resolve(object.value.Width) || height !== renderer.pdf.resolve(object.value.Height)) {
+        renderer.unsupported("Do/JpegDimensions");
+        throw new Error("JPEG dimensions do not match the PDF image dictionary");
+      }
+      return createImageBitmap(new Blob([bytes], { type: "image/jpeg" }));
+    }
+    if (marker === 218) break;
+    offset += length;
+  }
+  throw new Error("Missing JPEG frame dimensions");
+}
+
+async function paintStencilImage(renderer, object) {
+  const dictionary = object.value;
+  const width = renderer.pdf.resolve(dictionary.Width), height = renderer.pdf.resolve(dictionary.Height);
+  const bits = renderer.pdf.resolve(dictionary.BitsPerComponent) ?? 1;
+  const stride = Math.ceil(width / 8);
+  if (bits !== 1) {
+    renderer.unsupported("Do/StencilBits");
+    return;
+  }
+  const bytes = await renderer.pdf.decodeImageStream(object, width, height);
+  if (bytes.length < stride * height) throw new Error("Truncated PDF image stencil");
+  if (typeof renderer.state.fill !== "string") {
+    renderer.unsupported("Do/StencilPattern");
+    return;
+  }
+  const canvas = createCanvas(width, height);
+  const context = canvas.getContext("2d");
+  const mask = new ImageData(width, height);
+  const paintBit = renderer.pdf.resolve(dictionary.Decode)?.[0] === 1 ? 1 : 0;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const bit = (bytes[y * stride + (x >> 3)] >> (7 - (x & 7))) & 1;
+      mask.data[(y * width + x) * 4 + 3] = bit === paintBit ? 255 : 0;
+    }
+  }
+  context.putImageData(mask, 0, 0);
+  context.globalCompositeOperation = "source-in";
+  context.fillStyle = renderer.state.fill;
+  context.fillRect(0, 0, width, height);
+  drawUnitImage(renderer, canvas, { smoothing: renderer.pdf.resolve(dictionary.Interpolate) === true });
+  canvas.width = canvas.height = 0;
 }
 
 function drawUnitImage(renderer, image, options = {}) {
@@ -1919,10 +2474,25 @@ async function imageDataForXObject(renderer, object) {
   if (!validateImageBudget(renderer, dictionary) || !Number.isFinite(bits)) {
     return null;
   }
-  const colorSpace = renderer.pdf.resolve(dictionary.ColorSpace);
+  let colorSpace = renderer.pdf.resolveImageColorSpace(dictionary.ColorSpace, renderer.resources);
+  let colorModel = calibratedImageColor(renderer.pdf.resolveColorSpace(colorSpace));
+  if (Array.isArray(colorSpace) && colorSpace[0] === "ICCBased") {
+    const profile = renderer.pdf.objectFor(colorSpace[1]);
+    const components = renderer.pdf.resolve(profile?.value?.N);
+    if (profile?.stream) {
+      const bytes = await renderer.pdf.decodeStream(profile.stream.bytes, profile.value);
+      colorModel = iccImageColor(bytes, components);
+    }
+    if (!colorModel) {
+      renderer.unsupported("Do/ICCProfileFallback");
+      colorSpace = renderer.pdf.resolve(profile?.value?.Alternate) ??
+        ({ 1: "DeviceGray", 3: "DeviceRGB", 4: "DeviceCMYK" })[components];
+      colorModel = calibratedImageColor(renderer.pdf.resolveColorSpace(colorSpace));
+    }
+  }
   const palette = await indexedColorPalette(renderer.pdf, colorSpace);
   if (palette) {
-    const pixels = unpackIndexedSamples(applyImageDecodeParms(await renderer.pdf.decodeStream(object.stream.bytes, dictionary), dictionary, width, height), bits, width, height, dictionary.Decode);
+    const pixels = unpackIndexedSamples(await renderer.pdf.decodeImageStream(object, width, height), bits, width, height, dictionary.Decode);
     const alpha = await imageAlphaForXObject(renderer, dictionary, width, height);
     if (dictionary.SMask && !alpha) {
       renderer.unsupported("Do/ImageSoftMask");
@@ -1939,16 +2509,26 @@ async function imageDataForXObject(renderer, object) {
     }
     return imageData;
   }
-  if (bits !== 8 && (![1, 2, 4].includes(bits) || colorSpace !== "DeviceGray")) {
+  if (bits !== 8 && (![1, 2, 4].includes(bits) || colorSpace !== "DeviceGray" && colorModel?.ranges.length !== 2)) {
     return null;
   }
-  let pixels = applyImageDecodeParms(await renderer.pdf.decodeStream(object.stream.bytes, dictionary), dictionary, width, height);
+  let pixels = await renderer.pdf.decodeImageStream(object, width, height);
+  if (bits < 8 && colorSpace === "DeviceGray" && !colorModel) {
+    const stride = Math.ceil(width * bits / 8);
+    if (pixels.length < stride * height) return null;
+    const alpha = dictionary.SMask ? await imageAlphaForXObject(renderer, dictionary, width, height) : null;
+    if (dictionary.SMask && !alpha) {
+      renderer.unsupported("Do/ImageSoftMask");
+      return null;
+    }
+    return packedGrayImage(pixels, width, height, bits, stride, renderer.pdf.resolve(dictionary.Decode), alpha);
+  }
   if (bits !== 8) {
     if (pixels.length < Math.ceil(width * bits / 8) * height) return null;
     const maxSample = (1 << bits) - 1;
     pixels = Uint8Array.from(unpackIndexedSamples(pixels, bits, width, height), (sample) => Math.round(sample * 255 / maxSample));
   }
-  const components = imageComponents(colorSpace, pixels.length, width, height);
+  const components = colorModel ? colorModel.ranges.length / 2 : imageComponents(colorSpace, pixels.length, width, height);
   if (![1, 3, 4].includes(components)) {
     return null;
   }
@@ -1962,28 +2542,62 @@ async function imageDataForXObject(renderer, object) {
     return null;
   }
   const imageData = new ImageData(width, height);
+  const decode = renderer.pdf.resolve(dictionary.Decode);
   for (let pixelIndex = 0; pixelIndex < width * height; pixelIndex += 1) {
     const sourceIndex = pixelIndex * components;
     const targetIndex = pixelIndex * 4;
-    const decoded = decodeImageComponents(pixels, sourceIndex, components, dictionary.Decode);
-    if (components === 1) {
-      const gray = decoded[0];
+    if (colorModel) {
+      const channel = (index) => {
+        const low = decode?.[index * 2] ?? colorModel.ranges[index * 2];
+        const high = decode?.[index * 2 + 1] ?? colorModel.ranges[index * 2 + 1];
+        const value = low + pixels[sourceIndex + index] / 255 * (high - low);
+        return Math.max(colorModel.ranges[index * 2], Math.min(colorModel.ranges[index * 2 + 1], value));
+      };
+      const [r, g, b] = components === 1 ? colorModel.convert(channel(0)) : colorModel.convert(channel(0), channel(1), channel(2));
+      imageData.data[targetIndex] = r;
+      imageData.data[targetIndex + 1] = g;
+      imageData.data[targetIndex + 2] = b;
+    } else if (components === 1) {
+      const gray = decodeImageComponent(pixels[sourceIndex], decode?.[0], decode?.[1]);
       imageData.data[targetIndex] = gray;
       imageData.data[targetIndex + 1] = gray;
       imageData.data[targetIndex + 2] = gray;
     } else if (components === 4) {
-      const [red, green, blue] = cmykToRgb(decoded[0], decoded[1], decoded[2], decoded[3]);
+      const cyan = decodeImageComponent(pixels[sourceIndex], decode?.[0], decode?.[1]);
+      const magenta = decodeImageComponent(pixels[sourceIndex + 1], decode?.[2], decode?.[3]);
+      const yellow = decodeImageComponent(pixels[sourceIndex + 2], decode?.[4], decode?.[5]);
+      const black = decodeImageComponent(pixels[sourceIndex + 3], decode?.[6], decode?.[7]);
+      const [red, green, blue] = cmykToRgb(cyan, magenta, yellow, black);
       imageData.data[targetIndex] = red;
       imageData.data[targetIndex + 1] = green;
       imageData.data[targetIndex + 2] = blue;
     } else {
-      imageData.data[targetIndex] = decoded[0];
-      imageData.data[targetIndex + 1] = decoded[1];
-      imageData.data[targetIndex + 2] = decoded[2];
+      imageData.data[targetIndex] = decodeImageComponent(pixels[sourceIndex], decode?.[0], decode?.[1]);
+      imageData.data[targetIndex + 1] = decodeImageComponent(pixels[sourceIndex + 1], decode?.[2], decode?.[3]);
+      imageData.data[targetIndex + 2] = decodeImageComponent(pixels[sourceIndex + 2], decode?.[4], decode?.[5]);
     }
     imageData.data[targetIndex + 3] = alpha?.[pixelIndex] ?? 255;
   }
   return imageData;
+}
+
+function packedGrayImage(bytes, width, height, bits, stride, decode, alpha) {
+  const image = new ImageData(width, height);
+  const data = image.data;
+  const max = (1 << bits) - 1;
+  const gray = Uint8Array.from({ length: max + 1 }, (_, sample) =>
+    decodeImageComponent(Math.round(sample * 255 / max), decode?.[0], decode?.[1]));
+  let pixel = 0;
+  for (let y = 0; y < height; y++) {
+    const row = y * stride;
+    for (let x = 0, bit = 0; x < width; x++, bit += bits, pixel++) {
+      const sample = (bytes[row + (bit >> 3)] >> (8 - bits - (bit & 7))) & max;
+      const offset = pixel * 4;
+      data[offset] = data[offset + 1] = data[offset + 2] = gray[sample];
+      data[offset + 3] = alpha ? alpha[pixel] : 255;
+    }
+  }
+  return image;
 }
 
 async function imageAlphaForXObject(renderer, dictionary, width, height) {
@@ -2002,11 +2616,9 @@ async function imageAlphaForXObject(renderer, dictionary, width, height) {
   const filters = normalizeFilters(renderer.pdf.resolve(mask.Filter));
   let pixels;
   if (filters.length === 1 && ["DCTDecode", "DCT"].includes(filters[0])) {
-    const bitmap = await createImageBitmap(new Blob([maskObject.stream.bytes], { type: "image/jpeg" }));
+    const bitmap = await decodeJpeg(renderer, maskObject);
     try {
-      const canvas = document.createElement("canvas");
-      canvas.width = width;
-      canvas.height = height;
+      const canvas = createCanvas(width, height);
       const context = canvas.getContext("2d", { willReadFrequently: true });
       context.drawImage(bitmap, 0, 0, width, height);
       const rgba = context.getImageData(0, 0, width, height).data;
@@ -2016,7 +2628,7 @@ async function imageAlphaForXObject(renderer, dictionary, width, height) {
       bitmap.close();
     }
   } else if (filters.every(isDataImageFilter)) {
-    pixels = applyImageDecodeParms(await renderer.pdf.decodeStream(maskObject.stream.bytes, mask), mask, width, height);
+    pixels = await renderer.pdf.decodeImageStream(maskObject, width, height);
   } else {
     return null;
   }
@@ -2031,19 +2643,21 @@ async function imageAlphaForXObject(renderer, dictionary, width, height) {
 }
 
 class PdfValueParser {
-  constructor(source, position = 0) {
+  constructor(source, position = 0, maxDepth = DEFAULT_SECURITY_LIMITS.maxValueDepth) {
     this.source = source;
     this.position = position;
+    this.maxDepth = maxDepth;
   }
 
-  parseValue() {
+  parseValue(depth = 0) {
+    assertWithinLimit("PDF value nesting", depth, this.maxDepth);
     this.skipWhitespace();
     const char = this.source[this.position];
     if (char === "<" && this.source[this.position + 1] === "<") {
-      return this.parseDictionary();
+      return this.parseDictionary(depth);
     }
     if (char === "[") {
-      return this.parseArray();
+      return this.parseArray(depth);
     }
     if (char === "/") {
       return this.parseName();
@@ -2057,8 +2671,8 @@ class PdfValueParser {
     return this.parseAtomOrReference();
   }
 
-  parseDictionary() {
-    const dictionary = {};
+  parseDictionary(depth) {
+    const dictionary = Object.create(null);
     this.position += 2;
     while (this.position < this.source.length) {
       this.skipWhitespace();
@@ -2067,12 +2681,12 @@ class PdfValueParser {
         break;
       }
       const key = this.parseName();
-      dictionary[key] = this.parseValue();
+      dictionary[key] = this.parseValue(depth + 1);
     }
     return dictionary;
   }
 
-  parseArray() {
+  parseArray(depth) {
     const array = [];
     this.position += 1;
     while (this.position < this.source.length) {
@@ -2081,7 +2695,7 @@ class PdfValueParser {
         this.position += 1;
         break;
       }
-      array.push(this.parseValue());
+      array.push(this.parseValue(depth + 1));
     }
     return array;
   }
@@ -2201,7 +2815,7 @@ class PdfValueParser {
   }
 }
 
-function extractStream(source, bytes, streamIndex, dictionary) {
+function extractStream(source, bytes, streamIndex, dictionary, lengthFor = null) {
   if (!source.startsWith("stream", streamIndex) || !["\r", "\n"].includes(source[streamIndex + 6]) ||
       !dictionary || typeof dictionary !== "object") {
     return null;
@@ -2212,7 +2826,8 @@ function extractStream(source, bytes, streamIndex, dictionary) {
   } else if (source[dataStart] === "\n" || source[dataStart] === "\r") {
     dataStart += 1;
   }
-  const declaredLength = streamLength(source, dictionary.Length);
+  const declaredLength = lengthFor && dictionary.Length?.ref !== undefined ?
+    lengthFor(dictionary.Length) : streamLength(source, dictionary.Length);
   const hasLength = Number.isInteger(declaredLength) && declaredLength >= 0;
   let dataEnd = hasLength ? dataStart + declaredLength : source.indexOf("endstream", dataStart);
   if (dataEnd < 0 || dataEnd > bytes.length) {
@@ -2232,7 +2847,14 @@ function extractStream(source, bytes, streamIndex, dictionary) {
       dataEnd -= 1;
     }
   }
-  return { bytes: bytes.slice(dataStart, dataEnd), end: endstream + 9 };
+  return { bytes: bytes.subarray(dataStart, dataEnd), end: endstream + 9 };
+}
+
+function readXrefInteger(parser) {
+  const token = parser.readAtom();
+  const value = Number(token);
+  if (!/^\d+$/.test(token) || !Number.isSafeInteger(value)) throw new Error("Invalid cross-reference integer.");
+  return value;
 }
 
 function streamLength(source, value) {
@@ -2247,12 +2869,68 @@ function streamLength(source, value) {
   return match ? Number(match[1]) : NaN;
 }
 
-function tokenizeContent(source, maxTokens = DEFAULT_SECURITY_LIMITS.maxContentTokens) {
-  const parser = new PdfValueParser(source);
+const INLINE_IMAGE_KEYS = Object.freeze({
+  BPC: "BitsPerComponent", CS: "ColorSpace", D: "Decode", DP: "DecodeParms", F: "Filter",
+  H: "Height", IM: "ImageMask", I: "Interpolate", W: "Width",
+});
+
+function parseInlineImage(parser, limits) {
+  const { source } = parser;
+  const value = Object.create(null);
+  for (let count = 0; ; count++) {
+    assertWithinLimit("Inline image dictionary entries", count, limits.maxOperands);
+    parser.skipWhitespace();
+    if (source.startsWith("ID", parser.position) && WHITESPACE.has(source.charCodeAt(parser.position + 2))) break;
+    if (source[parser.position] !== "/") throw new Error("Invalid PDF inline image dictionary");
+    const key = parser.parseName();
+    value[Object.hasOwn(INLINE_IMAGE_KEYS, key) ? INLINE_IMAGE_KEYS[key] : key] = parser.parseValue();
+  }
+  parser.position += 3;
+  if (source[parser.position - 1] === "\r" && source[parser.position] === "\n") parser.position++;
+  const start = parser.position;
+  let end = -1;
+  const filter = normalizeFilters(value.Filter)[0];
+  if (!filter) {
+    const components = value.ImageMask || ["G", "DeviceGray", "Indexed", "I"].includes(value.ColorSpace) ? 1 :
+      ["CMYK", "DeviceCMYK"].includes(value.ColorSpace) ? 4 : ["RGB", "DeviceRGB"].includes(value.ColorSpace) ? 3 : 0;
+    const bits = value.ImageMask ? 1 : value.BitsPerComponent;
+    if (components && Number.isSafeInteger(value.Width) && Number.isSafeInteger(value.Height) &&
+      value.Width > 0 && value.Height > 0 && [1, 2, 4, 8, 16].includes(bits)) {
+      const length = Math.ceil(value.Width * components * bits / 8) * value.Height;
+      assertWithinLimit("Inline image bytes", length, limits.maxDecodedStreamBytes);
+      end = start + length;
+    }
+  }
+  if (end < 0) {
+    const terminator = ["AHx", "ASCIIHexDecode"].includes(filter) ? ">" :
+      ["A85", "ASCII85Decode"].includes(filter) ? "~>" : ["DCT", "DCTDecode"].includes(filter) ? "\xff\xd9" : null;
+    if (terminator) {
+      const position = source.indexOf(terminator, start);
+      if (position >= 0) end = position + terminator.length;
+    } else {
+      for (let candidate = source.indexOf("EI", start); candidate >= 0; candidate = source.indexOf("EI", candidate + 2)) {
+        if (WHITESPACE.has(source.charCodeAt(candidate - 1)) &&
+            (candidate + 2 === source.length || WHITESPACE.has(source.charCodeAt(candidate + 2)))) {
+          end = candidate - 1;
+          break;
+        }
+      }
+    }
+  }
+  if (end < start) throw new Error("Missing inline image end marker");
+  assertWithinLimit("Inline image bytes", end - start, limits.maxDecodedStreamBytes);
+  parser.position = end;
+  parser.skipWhitespace();
+  if (parser.readAtom() !== "EI") throw new Error("Invalid PDF inline image end marker");
+  return { value, stream: { bytes: Uint8Array.from(source.slice(start, end), (char) => char.charCodeAt(0)) } };
+}
+
+function tokenizeContent(source, limits) {
+  const parser = new PdfValueParser(source, 0, limits.maxValueDepth);
   const tokens = [];
   while (parser.position < source.length) {
-    if (tokens.length >= maxTokens) {
-      throw new Error(`PDF limit exceeded: content tokens > ${maxTokens}`);
+    if (tokens.length >= limits.maxContentTokens) {
+      throw new PdfLimitError(`PDF limit exceeded: content tokens > ${limits.maxContentTokens}`);
     }
     parser.skipWhitespace();
     if (parser.position >= source.length) {
@@ -2265,7 +2943,9 @@ function tokenizeContent(source, maxTokens = DEFAULT_SECURITY_LIMITS.maxContentT
     }
     const atom = parser.readAtom();
     const number = Number(atom);
-    if (Number.isFinite(number)) {
+    if (atom === "BI") {
+      tokens.push({ type: "image", value: parseInlineImage(parser, limits) });
+    } else if (Number.isFinite(number)) {
       tokens.push({ type: "value", value: number });
     } else {
       tokens.push({ type: "operator", value: atom });
@@ -2279,17 +2959,29 @@ async function inflate(bytes, maxBytes = DEFAULT_SECURITY_LIMITS.maxDecodedStrea
   if (!Decompression) {
     throw new Error("This browser does not expose DecompressionStream for FlateDecode");
   }
-  const stream = new Blob([bytes]).stream().pipeThrough(new Decompression("deflate"));
+  const stream = new Blob([bytes]).stream().pipeThrough(new Decompression("deflate"), { signal });
+  return readBoundedStream(stream, "Decoded Flate stream size", maxBytes, signal);
+}
+
+async function readBoundedStream(stream, label, maxBytes, signal) {
+  if (!stream) return new Uint8Array();
   const reader = stream.getReader();
   const chunks = [];
   let total = 0;
-  for (;;) {
-    assertNotAborted(signal);
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    assertWithinLimit("Decoded Flate stream size", total, maxBytes);
-    chunks.push(value);
+  try {
+    for (;;) {
+      assertNotAborted(signal);
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      assertWithinLimit(label, total, maxBytes);
+      if (value.byteLength) chunks.push(value);
+    }
+  } catch (error) {
+    await reader.cancel(error).catch(() => {});
+    throw error;
+  } finally {
+    reader.releaseLock();
   }
   const output = new Uint8Array(total);
   let offset = 0;
@@ -2504,7 +3196,7 @@ function normalizeFilters(filter) {
 }
 
 function isDataImageFilter(filter) {
-  return ["FlateDecode", "Fl", "ASCIIHexDecode", "AHx", "ASCII85Decode", "A85", "RunLengthDecode", "RL"].includes(filter);
+  return ["FlateDecode", "Fl", "ASCIIHexDecode", "AHx", "ASCII85Decode", "A85", "RunLengthDecode", "RL", "CCITTFaxDecode", "CCF"].includes(filter);
 }
 
 function recordFilter(filters, value) {
@@ -2651,6 +3343,32 @@ function clampDimension(value, fallback) {
   return value;
 }
 
+function positiveNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function orderedBox(box) {
+  if (box?.length !== 4 || !box.every(Number.isFinite)) return null;
+  const [a, b, c, d] = box;
+  return [Math.min(a, c), Math.min(b, d), Math.max(a, c), Math.max(b, d)];
+}
+
+function intersectPageBoxes(mediaBox, cropBox) {
+  const crop = orderedBox(cropBox);
+  const media = orderedBox(mediaBox);
+  if (!crop || !media) return crop;
+  const box = [Math.max(media[0], crop[0]), Math.max(media[1], crop[1]), Math.min(media[2], crop[2]), Math.min(media[3], crop[3])];
+  return box[2] > box[0] && box[3] > box[1] ? box : media;
+}
+
+function createCanvas(width, height) {
+  if (!globalThis.document) return new OffscreenCanvas(width, height);
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  return canvas;
+}
+
 async function indexedColorPalette(pdf, colorSpace) {
   if (!isIndexedColorSpace(colorSpace)) {
     return null;
@@ -2793,30 +3511,31 @@ function cmykToRgb(cyanByte, magentaByte, yellowByte, blackByte) {
   ];
 }
 
-function applyImageDecodeParms(bytes, dictionary, width, height) {
-  const params = imageDecodeParms(dictionary);
+function applyImageDecodeParms(bytes, dictionary, width, height, pdf) {
+  const allParams = pdf.resolve(dictionary.DecodeParms ?? dictionary.DP);
+  const filters = normalizeFilters(pdf.resolve(dictionary.Filter));
+  const index = filters.findIndex((filter) => filter === "FlateDecode" || filter === "Fl");
+  const params = pdf.resolve(Array.isArray(allParams) ? allParams[index] : allParams);
   const predictor = Number(params?.Predictor) || 1;
   if (predictor <= 1) {
     return bytes;
   }
-  const colors = Number(params.Colors) || imageComponents(dictionary.ColorSpace, bytes.length, width, height) || 1;
-  const bits = Number(params.BitsPerComponent) || Number(dictionary.BitsPerComponent) || 8;
-  const columns = Number(params.Columns) || width;
-  if (bits !== 8 || colors < 1 || columns < 1) {
-    return bytes;
+  const colors = params.Colors ?? 1;
+  const bits = params.BitsPerComponent ?? 8;
+  const columns = params.Columns ?? 1;
+  if (![1, 2, 4, 8, 16].includes(bits) || !Number.isInteger(colors) || colors < 1 || colors > 4 ||
+      columns !== width || bits !== (pdf.resolve(dictionary.BitsPerComponent) ?? 8)) {
+    throw new Error("Invalid PDF image predictor geometry");
   }
-  if (predictor === 2) {
+  const rowLength = Math.ceil(colors * columns * bits / 8);
+  pdf.limit("Image predictor bytes", rowLength * height, pdf.limits.maxDecodedStreamBytes);
+  if (predictor === 2 && bits === 8 && bytes.length === rowLength * height) {
     return applyTiffPredictor(bytes, colors, columns, height);
   }
-  if (predictor >= 10 && predictor <= 15) {
-    return applyPngPredictor(bytes, colors, columns, height);
+  if (predictor >= 10 && predictor <= 15 && bytes.length === (rowLength + 1) * height) {
+    return applyPngPredictor(bytes, Math.ceil(colors * bits / 8), rowLength, height);
   }
-  return bytes;
-}
-
-function imageDecodeParms(dictionary) {
-  const params = dictionary.DecodeParms || dictionary.DP;
-  return Array.isArray(params) ? params[0] : params;
+  throw new Error("Unsupported or truncated PDF image predictor");
 }
 
 function applyTiffPredictor(bytes, colors, columns, rows) {
@@ -2831,18 +3550,18 @@ function applyTiffPredictor(bytes, colors, columns, rows) {
   return output;
 }
 
-function applyPngPredictor(bytes, colors, columns, rows) {
-  const rowLength = colors * columns;
+function applyPngPredictor(bytes, stride, rowLength, rows) {
   const output = new Uint8Array(rowLength * rows);
   let inputOffset = 0;
   let outputOffset = 0;
   for (let row = 0; row < rows && inputOffset < bytes.length; row += 1) {
     const filter = bytes[inputOffset++];
+    if (filter > 4) throw new Error("Invalid PNG predictor row type");
     for (let index = 0; index < rowLength && inputOffset < bytes.length; index += 1) {
       const raw = bytes[inputOffset++];
-      const left = index >= colors ? output[outputOffset + index - colors] : 0;
+      const left = index >= stride ? output[outputOffset + index - stride] : 0;
       const up = row > 0 ? output[outputOffset + index - rowLength] : 0;
-      const upperLeft = row > 0 && index >= colors ? output[outputOffset + index - rowLength - colors] : 0;
+      const upperLeft = row > 0 && index >= stride ? output[outputOffset + index - rowLength - stride] : 0;
       output[outputOffset + index] = (raw + pngPredictorValue(filter, left, up, upperLeft)) & 0xff;
     }
     outputOffset += rowLength;
@@ -2875,15 +3594,6 @@ function paethPredictor(left, up, upperLeft) {
     return left;
   }
   return upDistance <= upperLeftDistance ? up : upperLeft;
-}
-
-function decodeImageComponents(bytes, sourceIndex, components, decode) {
-  const values = [];
-  for (let index = 0; index < components; index += 1) {
-    const value = bytes[sourceIndex + index] || 0;
-    values.push(decodeImageComponent(value, decode?.[index * 2], decode?.[index * 2 + 1]));
-  }
-  return values;
 }
 
 function decodeImageComponent(value, low, high) {
@@ -3027,30 +3737,42 @@ function decodeGlyphRun(bytes, font) {
 }
 
 function matchMappedGlyph(bytes, index, codeByteWidths, font) {
-  if (!font.toUnicode?.size) {
+  if (!font.glyphMaps) {
     return null;
   }
   for (const byteWidth of codeByteWidths) {
     if (index + byteWidth > bytes.length) {
       continue;
     }
-    const codeBytes = bytes.slice(index, index + byteWidth);
-    const key = codeBytes.map((byte) => byte.toString(16).toUpperCase().padStart(2, "0")).join("");
-    if (!font.toUnicode.has(key)) {
+    let code = 0;
+    for (let offset = 0; offset < byteWidth; offset++) code = code * 256 + bytes[index + offset];
+    const text = font.glyphMaps.get(byteWidth)?.get(code);
+    if (text === undefined) {
       continue;
     }
-    const code = parseInt(key, 16);
     return {
       byteWidth,
       glyph: {
         code,
         glyphName: font.codeToGlyphName?.get(code) || standardGlyphName(code),
-        text: font.toUnicode.get(key),
+        text,
         width: fontWidth(font, code),
       },
     };
   }
   return null;
+}
+
+function numericGlyphMaps(cmap) {
+  if (!cmap?.size) return null;
+  const maps = new Map();
+  for (const [hex, text] of cmap) {
+    const width = hex.length / 2;
+    if (!Number.isInteger(width) || width < 1 || width > 4) continue;
+    if (!maps.has(width)) maps.set(width, new Map());
+    maps.get(width).set(parseInt(hex, 16), text);
+  }
+  return maps;
 }
 
 function codeFromBytes(bytes) {
@@ -3089,14 +3811,30 @@ function transformPoint(matrix, x, y) {
   return [matrix[0] * x + matrix[2] * y + matrix[4], matrix[1] * x + matrix[3] * y + matrix[5]];
 }
 
+function clipPolygon(vertices, distance) {
+  const clipped = [];
+  for (let index = 0; index < vertices.length; index++) {
+    const current = vertices[index], next = vertices[(index + 1) % vertices.length];
+    const a = distance(current), b = distance(next);
+    if (a >= 0) clipped.push(current);
+    if ((a < 0) !== (b < 0)) {
+      const t = a / (a - b);
+      clipped.push({ x: current.x + t * (next.x - current.x), y: current.y + t * (next.y - current.y) });
+    }
+  }
+  return clipped;
+}
+
 function softMaskKey(mask) {
   return `${mask.dictionary.G?.ref || "direct"}:${mask.dictionary.S}:${mask.ctm.join(",")}`;
 }
 
-async function pdfColorFunction(pdf, reference, visited = new Set(), depth = 0) {
+async function pdfColorFunction(pdf, reference, checkpoint, visited = new Set(), depth = 0) {
+  checkpoint();
   if (depth > 8) return null;
   if (Array.isArray(reference)) {
-    const functions = await Promise.all(reference.map((item) => pdfColorFunction(pdf, item, visited, depth + 1)));
+    const functions = [];
+    for (const item of reference) functions.push(await pdfColorFunction(pdf, item, checkpoint, visited, depth + 1));
     return functions.every(Boolean) ? (input) => functions.flatMap((fn) => fn(input)) : null;
   }
   const dictionary = pdf.resolve(reference);
@@ -3122,7 +3860,8 @@ async function pdfColorFunction(pdf, reference, visited = new Set(), depth = 0) 
     if (!Array.isArray(parts) || !parts.length || !Array.isArray(encode) || encode.length !== parts.length * 2 ||
         !encode.every(Number.isFinite) || bounds.length !== parts.length + 1 ||
         bounds.some((bound, index) => !Number.isFinite(bound) || index && bound <= bounds[index - 1])) return null;
-    const functions = await Promise.all(parts.map((item) => pdfColorFunction(pdf, item, next, depth + 1)));
+    const functions = [];
+    for (const item of parts) functions.push(await pdfColorFunction(pdf, item, checkpoint, next, depth + 1));
     if (functions.some((fn) => !fn)) return null;
     return (input) => {
       const value = Math.min(domain[1], Math.max(domain[0], input));
@@ -3178,17 +3917,18 @@ function colorFromOperands(operator, operands) {
 function colorFromColorSpace(colorSpace, operands) {
   const components = operands.filter((operand) => typeof operand === "number");
   const name = Array.isArray(colorSpace) ? colorSpace[0] : colorSpace;
-  if (name === "DeviceGray" || components.length === 1) {
+  if (name === "DeviceGray") {
     const value = colorComponent(components[0]);
     return `rgb(${value}, ${value}, ${value})`;
   }
-  if (name === "DeviceCMYK" || components.length >= 4) {
+  if (name === "DeviceCMYK") {
     const [cyan, magenta, yellow, black] = components.map((value) => clamp01(value));
     const red = colorComponent((1 - cyan) * (1 - black));
     const green = colorComponent((1 - magenta) * (1 - black));
     const blue = colorComponent((1 - yellow) * (1 - black));
     return `rgb(${red}, ${green}, ${blue})`;
   }
+  if (name !== "DeviceRGB") return null;
   const [red, green, blue] = components.slice(-3).map(colorComponent);
   return `rgb(${red || 0}, ${green || 0}, ${blue || 0})`;
 }
@@ -3231,9 +3971,11 @@ function assertNotAborted(signal) {
   }
 }
 
+class PdfLimitError extends Error {}
+
 function assertWithinLimit(name, value, maximum) {
   if (Number.isFinite(maximum) && value > maximum) {
-    throw new Error(`PDF limit exceeded: ${name} ${value} > ${maximum}`);
+    throw new PdfLimitError(`PDF limit exceeded: ${name} ${value} > ${maximum}`);
   }
 }
 
@@ -3321,12 +4063,13 @@ function embeddedFontEntry(descriptor) {
   return null;
 }
 
-async function installEmbeddedBrowserFont(embedded, metrics, toUnicode, font, descendantFont) {
+async function installEmbeddedBrowserFont(pdf, embedded, metrics, toUnicode, font, descendantFont) {
   if (!embedded?.bytes || embedded.loaded || !["Type1C", "CIDFontType0C", "truetype"].includes(embedded.format)) {
     return;
   }
-  if (typeof document === "undefined") return;
-  if (!document.fonts || typeof FontFace === "undefined") {
+  const fontSet = globalThis.fonts ?? globalThis.document?.fonts;
+  if (!fontSet || typeof FontFace === "undefined") {
+    if (typeof process !== "undefined" && process.versions?.node) return;
     embedded.error = "Browser font installation is unavailable";
     return;
   }
@@ -3334,7 +4077,6 @@ async function installEmbeddedBrowserFont(embedded, metrics, toUnicode, font, de
     embedded.error = `Unsupported CID CFF encoding ${String(font.Encoding || "unknown")}`;
     return;
   }
-  if (embedded.format === "truetype" && embedded.outlineFont?.browserInstallable) return;
   try {
     const fontBytes = embedded.format === "truetype"
       ? buildOpenTypeTrueTypeFont(embedded.outlineFont, toUnicode, font, descendantFont, embedded.family)
@@ -3344,10 +4086,13 @@ async function installEmbeddedBrowserFont(embedded, metrics, toUnicode, font, de
       style: fontStyleFor({ baseFont: font.BaseFont }),
     });
     await fontFace.load();
-    document.fonts.add(fontFace);
+    pdf.checkpoint();
+    fontSet.add(fontFace);
+    pdf.fontFaces.push([fontSet, fontFace]);
     embedded.loaded = true;
     embedded.error = null;
   } catch (error) {
+    if (error.name === "AbortError" || error instanceof PdfLimitError) throw error;
     embedded.error = `Could not install embedded ${embedded.format} font: ${error.message}`;
   }
 }

@@ -260,7 +260,20 @@ async function renderSelectedDocument() {
 function getLoadedPdf(url) {
   if (loadedPdfEntry?.url !== url) {
     retirePdfJsDocument();
-    loadedPdfEntry = { url, promise: loadPdfLite(url) };
+    const previous = loadedPdfEntry;
+    previous?.controller.abort();
+    previous?.document?.destroy();
+    const controller = new AbortController();
+    const entry = { url, controller, promise: null, document: null };
+    entry.promise = loadPdfLite(url, { signal: controller.signal }).then((document) => {
+      entry.document = document;
+      if (controller.signal.aborted) {
+        document.destroy();
+        throw controller.signal.reason;
+      }
+      return document;
+    });
+    loadedPdfEntry = entry;
   }
   const entry = loadedPdfEntry;
   return entry.promise.catch((error) => {
