@@ -88,6 +88,113 @@ try {
   await page.waitForFunction(() => typeof window.renderPdf === "function");
 
   const tests = [
+    ["applies isolated group opacity once to overlapping fills", async () => {
+      const pdf = graphicsPdf("/Half gs /G Do",
+        "/ExtGState << /Half << /ca 0.5 >> >> /XObject << /G 5 0 R >>", [
+          [5, pdfStream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true /CS /DeviceRGB >>",
+            "1 0 0 rg 10 10 50 80 re f 40 10 50 80 re f")],
+        ]);
+      const result = await probe(page, pdf, [[20, 50], [50, 50], [80, 50], [95, 50]]);
+      const expected = [[255, 127, 127, 255], [255, 127, 127, 255], [255, 127, 127, 255], [255, 255, 255, 255]];
+      assert.ok(result.pixels.every((pixel, index) => pixel.every((value, channel) =>
+        Math.abs(value - expected[index][channel]) <= 1)), JSON.stringify(result));
+      assert.deepEqual(result.unsupported, []);
+      const reference = await probeReference(page, pdf, [[20, 50], [50, 50], [80, 50], [95, 50]]);
+      assert.ok(result.pixels.every((pixel, index) => pixel.every((value, channel) =>
+        Math.abs(value - reference[index][channel]) <= 1)), JSON.stringify({ result, reference }));
+    }],
+    ["knocks out the earlier fill at the later object's shape, not its opacity", async () => {
+      const pdf = graphicsPdf("/G Do", "/XObject << /G 5 0 R >>", [
+        [5, pdfStream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true /K true /CS /DeviceRGB >> /Resources << /ExtGState << /Half << /ca 0.5 >> >> >>",
+          "/Half gs 1 0 0 rg 10 10 50 80 re f 0 0 1 rg 40 10 50 80 re f")],
+      ]);
+      const result = await probe(page, pdf, [[20, 50], [50, 50], [80, 50], [95, 50]]);
+      assert.deepEqual(result.pixels, [[255, 127, 127, 255], [127, 127, 255, 255], [127, 127, 255, 255], [255, 255, 255, 255]]);
+      assert.deepEqual(result.unsupported, []);
+    }],
+    ["uses the unmasked shape of a nested vector group and a soft-masked fill", async () => {
+      const pdf = graphicsPdf("/G Do", "/XObject << /G 5 0 R >>", [
+        [5, pdfStream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true /K true >> /Resources << /XObject << /Child 6 0 R >> /ExtGState << /Mask << /SMask << /S /Alpha /G 7 0 R >> >> >> >>",
+          "1 0 0 rg 10 10 80 80 re f /Child Do /Mask gs 0 1 0 rg 60 10 20 80 re f")],
+        [6, pdfStream("/Type /XObject /Subtype /Form /BBox [30 10 55 90] /Group << /S /Transparency /I true >> /Resources << /ExtGState << /Half << /ca 0.5 >> >> >>",
+          "/Half gs 0 0 1 rg 30 10 25 80 re f")],
+        [7, pdfStream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> /Resources << /ExtGState << /Half << /ca 0.5 >> >> >>",
+          "/Half gs 0 0 100 100 re f")],
+      ]);
+      const result = await probe(page, pdf, [[20, 50], [40, 50], [65, 50], [85, 50]]);
+      assert.deepEqual(result.unsupported, []);
+      assert.deepEqual(result.pixels, [[255, 0, 0, 255], [127, 127, 255, 255], [127, 255, 127, 255], [255, 0, 0, 255]]);
+    }],
+    ["filters downscaled RGB photos by default without overriding explicit image interpolation", async () => {
+      const pixels = Buffer.from([0, 255, 0, 255].flatMap(() => [0, 255, 0, 255].flatMap(value => [value, value, value]))).toString("latin1");
+      const make = (interpolate) => graphicsPdf("q 2 0 0 2 10 10 cm /Photo Do Q", "/XObject << /Photo 5 0 R >>", [
+        [5, pdfStream(`/Type /XObject /Subtype /Image /ColorSpace /DeviceRGB /Width 4 /Height 4 /BitsPerComponent 8 ${interpolate}`, pixels)],
+      ]);
+      const points = [[10, 88], [11, 88]];
+      const automatic = await probe(page, make(""), points);
+      assert.ok(automatic.pixels.every(([r, g, b, a]) => Math.abs(r - 128) <= 1 && g === r && b === r && a === 255));
+      const explicit = await probe(page, make("/Interpolate false"), points);
+      assert.ok(explicit.pixels.every(([value]) => value === 0 || value === 255));
+      assert.deepEqual(explicit.unsupported, []);
+    }],
+    ["paints sparse patterns without allocating the entire repeat interval", async () => {
+      const pdf = graphicsPdf("/Pattern cs /Tile scn 0 0 100 100 re f",
+        "/Pattern << /Tile 5 0 R >>", [
+          [5, pdfStream("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 50000 /YStep 20 /Matrix [1 0 0 1 5 5]",
+            "1 0 0 rg 0 0 10 10 re f")],
+        ]);
+      const points = [[8, 92], [8, 81], [8, 72], [30, 72]];
+      const result = await probe(page, pdf, points, { limits: { maxPageDimensionPx: 128, maxTransparencyPixels: 10_000 } });
+      assert.deepEqual(result.pixels, [[255, 0, 0, 255], [255, 255, 255, 255], [255, 0, 0, 255], [255, 255, 255, 255]]);
+      assert.deepEqual(result.unsupported, []);
+      assert.deepEqual(result.pixels, await probeReference(page, pdf, points));
+    }],
+    ["rasterizes free-form, lattice, and patch meshes with their decoded vertex colors", async () => {
+      const positions = [[10, 10], [90, 10], [10, 90], [90, 90]];
+      const colors = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]];
+      const records = positions.map((point, index) => [...point, ...colors[index]]);
+      const boundary = [[10, 10], [37, 10], [63, 10], [90, 10], [90, 37], [90, 63],
+        [90, 90], [63, 90], [37, 90], [10, 90], [10, 63], [10, 37]];
+      for (const [type, bytes, specific] of [
+        [4, records.flatMap((record, index) => [index === 3 ? 1 : 0, ...record]), "/BitsPerFlag 8"],
+        [5, records.flat(), "/VerticesPerRow 2"],
+        [6, [0, ...boundary.flat(), ...[colors[0], colors[1], colors[3], colors[2]].flat()], "/BitsPerFlag 8"],
+        [7, [0, ...boundary.flat(), 37, 37, 63, 37, 63, 63, 37, 63,
+          ...[colors[0], colors[1], colors[3], colors[2]].flat()], "/BitsPerFlag 8"],
+      ]) {
+        const pdf = graphicsPdf("/Sh sh", "/Shading << /Sh 5 0 R >>", [
+          [5, pdfStream(`/ShadingType ${type} /ColorSpace /DeviceRGB /Filter /ASCIIHexDecode /BitsPerCoordinate 8 /BitsPerComponent 8 ${specific} /Decode [0 255 0 255 0 1 0 1 0 1]`,
+            `${Buffer.from(bytes).toString("hex")}>`)],
+        ]);
+        const points = [[5, 5], [15, 85], [84, 85], [15, 16], [84, 16]];
+        const result = await probe(page, pdf, points);
+        assert.deepEqual(result.unsupported, []);
+        assert.deepEqual(result.pixels[0], [255, 255, 255, 255]);
+        const reference = await probeReference(page, pdf, points);
+        assert.ok(reference.every((pixel, index) => pixel.every((value, channel) =>
+          Math.abs(value - result.pixels[index][channel]) <= 12)), JSON.stringify({ type, reference, ours: result.pixels }));
+      }
+    }],
+    ["unites embedded glyph clips at ET and restores the previous clip at Q", async () => {
+      const pdf = subsetTrueTypePdf(false, false, {
+        text: "q BT /F1 30 Tf 7 Tr 10 10 Td (A) Tj 24 0 Td (A) Tj ET 1 0 0 rg 0 0 80 60 re f Q 0 1 0 rg 70 0 10 10 re f",
+      });
+      const points = [[15, 42], [31, 42], [41, 42], [75, 55]];
+      const result = await probe(page, pdf, points);
+      assert.deepEqual(result.pixels, [[255, 0, 0, 255], [255, 255, 255, 255], [255, 0, 0, 255], [0, 255, 0, 255]]);
+      assert.deepEqual(result.unsupported, []);
+      assert.deepEqual(result.pixels, await probeReference(page, pdf, points));
+    }],
+    ["uses the transformed component outline for compound TrueType text clipping", async () => {
+      const pdf = subsetTrueTypePdf(false, false, {
+        compound: true, text: "BT /F1 30 Tf 7 Tr 10 10 Td (A) Tj ET 0 0 1 rg 0 0 80 60 re f",
+      });
+      const points = [[12, 45], [16, 43], [24, 40]];
+      const result = await probe(page, pdf, points);
+      assert.deepEqual(result.pixels, [[255, 255, 255, 255], [0, 0, 255, 255], [255, 255, 255, 255]]);
+      assert.deepEqual(result.unsupported, []);
+      assert.deepEqual(result.pixels, await probeReference(page, pdf, points));
+    }],
     ["paints colored and stencil Type 3 glyph procedures with their PDF advances", async () => {
       const pdf = graphicsPdf("0 0 1 rg BT /Glyph 20 Tf 10 20 Td (AB) Tj 3 Tr (A) Tj 0 Tr (B) Tj ET",
         "/Font << /Glyph 5 0 R >>", [
@@ -1471,11 +1578,11 @@ function cidCffPdf(encoding = "Identity-H", charsetFormat = 0, shape = "rectangl
   ]);
 }
 
-function subsetTrueTypePdf(cid, withGlyphIdsOnly = false) {
-  const font = syntheticTrueTypeSubset();
+function subsetTrueTypePdf(cid, withGlyphIdsOnly = false, options = {}) {
+  const font = syntheticTrueTypeSubset(options.compound);
   const glyphIds = Buffer.alloc(132);
   glyphIds.writeUInt16BE(1, 130);
-  const text = `BT /F1 30 Tf 1 0 0 1 10 10 Tm ${cid ? withGlyphIdsOnly ? "<0041>" : "<0001>" : "(A)"} Tj ET`;
+  const text = options.text ?? `BT /F1 30 Tf 1 0 0 1 10 10 Tm ${cid ? withGlyphIdsOnly ? "<0041>" : "<0001>" : "(A)"} Tj ET`;
   const cmap = "/CIDInit /ProcSet findresource begin\nbegincmap\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n1 beginbfchar\n<0001> <0041>\nendbfchar\nendcmap\nend";
   return buildPdf([
     [1, "<< /Type /Catalog /Pages 2 0 R >>"],
@@ -1493,7 +1600,8 @@ function subsetTrueTypePdf(cid, withGlyphIdsOnly = false) {
   ]);
 }
 
-function syntheticTrueTypeSubset() {
+function syntheticTrueTypeSubset(compound = false) {
+  const glyphCount = compound ? 3 : 2;
   const head = Buffer.alloc(54);
   head.writeUInt32BE(0x00010000);
   head.writeUInt32BE(0x5f0f3cf5, 12);
@@ -1507,13 +1615,12 @@ function syntheticTrueTypeSubset() {
   hhea.writeInt16BE(-200, 6);
   hhea.writeUInt16BE(600, 10);
   hhea.writeInt16BE(600, 16);
-  hhea.writeUInt16BE(2, 34);
-  const hmtx = Buffer.alloc(8);
-  hmtx.writeUInt16BE(600, 0);
-  hmtx.writeUInt16BE(600, 4);
+  hhea.writeUInt16BE(glyphCount, 34);
+  const hmtx = Buffer.alloc(4 * glyphCount);
+  for (let index = 0; index < glyphCount; index++) hmtx.writeUInt16BE(600, index * 4);
   const maxp = Buffer.alloc(32);
   maxp.writeUInt32BE(0x00010000);
-  maxp.writeUInt16BE(2, 4);
+  maxp.writeUInt16BE(glyphCount, 4);
   maxp.writeUInt16BE(4, 6);
   maxp.writeUInt16BE(1, 8);
   const glyph = Buffer.alloc(34);
@@ -1525,16 +1632,25 @@ function syntheticTrueTypeSubset() {
   for (const [index, value] of [0, 600, 0, -600, 0, 0, 600, 0].entries()) {
     glyph.writeInt16BE(value, 18 + index * 2);
   }
-  const loca = Buffer.alloc(12);
-  loca.writeUInt32BE(34, 8);
+  let glyf = glyph;
+  const loca = Buffer.alloc(4 * (glyphCount + 1));
+  loca.writeUInt32BE(glyph.length, 8);
+  if (compound) {
+    const component = Buffer.alloc(20);
+    for (const [index, value] of [-1, 100, 100, 400, 400, 11, 1, 100, 100, 8192].entries()) {
+      component.writeInt16BE(value, index * 2);
+    }
+    glyf = Buffer.concat([glyph, component]);
+    loca.writeUInt32BE(glyf.length, 12);
+  }
   const cmap = Buffer.alloc(274);
   cmap.writeUInt16BE(1, 2);
   cmap.writeUInt16BE(1, 4);
   cmap.writeUInt32BE(12, 8);
   cmap.writeUInt16BE(0, 12);
   cmap.writeUInt16BE(262, 14);
-  cmap[18 + 65] = 1;
-  const tables = new Map([["cmap", cmap], ["glyf", glyph], ["head", head], ["hhea", hhea],
+  cmap[18 + 65] = compound ? 2 : 1;
+  const tables = new Map([["cmap", cmap], ["glyf", glyf], ["head", head], ["hhea", hhea],
     ["hmtx", hmtx], ["loca", loca], ["maxp", maxp]]);
   const entries = Array.from(tables).sort(([a], [b]) => a.localeCompare(b));
   const output = Buffer.alloc(12 + entries.length * 16 + entries.reduce((sum, [, bytes]) => sum + Math.ceil(bytes.length / 4) * 4, 0));

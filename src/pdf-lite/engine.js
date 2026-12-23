@@ -2,6 +2,7 @@ import { decodeCcitt } from "./ccitt.js";
 import { calibratedImageColor, iccImageColor } from "./image-color.js";
 import { compileColorCalculator } from "./color-calculator.js";
 import { parseType1Outlines, type1GlyphOutline } from "./type1.js";
+import { rasterizeMesh, readMesh } from "./mesh-shading.js";
 
 const WHITESPACE = new Set([0, 9, 10, 12, 13, 32]);
 const DELIMITERS = new Set([40, 41, 60, 62, 91, 93, 123, 125, 47, 37]);
@@ -47,6 +48,8 @@ export const DEFAULT_SECURITY_LIMITS = Object.freeze({
   maxTransparencyPixels: 4_000_000,
   maxActiveTransparencyPixels: 12_000_000,
   maxRenderPatternPixels: 12_000_000,
+  maxMeshRecords: 65_536,
+  maxMeshPixelWork: 8_000_000,
   maxColorFunctionNodes: 4096,
   maxColorFunctionSteps: 4_000_000,
   maxOutlineSteps: 1_000_000,
@@ -83,6 +86,8 @@ const CENSUS_KNOWN_OPERATORS = new Set(
   "q Q cm w M d J j rg g RG G cs CS sc scn SC SCN ri i BT ET Tc Tw Tz TL Ts Td TD Tm T* Tj TJ ' \" m l c v y re h W W* S s f F f* B B* b b* n BDC BMC EMC MP DP ID EI".split(" ")
 );
 const DIRECT_PAINT_OPERATORS = new Set(["Tj", "TJ", "'", "\"", "S", "s", "f", "F", "f*", "B", "B*", "b", "b*"]);
+const KNOCKOUT_COMPLEX_OPERATORS = new Set(["sh", "Tj", "TJ", "'", "\"", "B", "B*", "b", "b*"]);
+const VECTOR_SHAPE_OPERATORS = new Set("q Q cm w M d J j rg g RG G k K m l c v y re h W W* S s f F f* B B* b b* n BMC BDC EMC MP DP ri i BX EX".split(" "));
 const COLOR_OPERATORS = new Set(["g", "G", "rg", "RG", "k", "K", "cs", "CS", "sc", "SC", "scn", "SCN", "sh"]);
 
 export async function loadPdfLite(url, options = {}) {
@@ -305,6 +310,7 @@ class PdfLiteDocument {
               if (shading?.ShadingType === 2) record("shading:axial");
               else if (shading?.ShadingType === 3) record("shading:radial");
               else if (shading?.ShadingType === 1) record("shading:function-based");
+              else if ([4, 5, 6, 7].includes(shading?.ShadingType)) record("shading:mesh");
               else record(`shading:unsupported-type:${shading?.ShadingType || "unknown"}`);
               break;
             }
@@ -991,6 +997,7 @@ class PdfLiteDocument {
       paintCodes: embeddedFont?.loaded ? embeddedFont.paintCodes : null,
       embeddedFontError: embeddedFont?.error || null,
       embeddedOutlineFont: embeddedFont?.outlineFont || null,
+      outlineGids: embeddedFont?.outlineGids || null,
       embeddedOutlineLoaded: Boolean(embeddedFont?.outlineFont),
       embeddedOutlineUsable,
       embeddedOutlineExperimental,
@@ -1196,7 +1203,7 @@ class ContentRenderer {
     this.nonIsolatedGroupDepth = 0;
     this.fontMode = metrics.fontMode || "stable";
     this.signal = metrics.signal ? AbortSignal.any([metrics.signal, pdf.signal]) : pdf.signal;
-    this.work = metrics.work || { operators: 0, tokens: 0, patternPixels: 0, colorFunctions: 0, colorSteps: 0, outlineSteps: 0,
+    this.work = metrics.work || { operators: 0, tokens: 0, patternPixels: 0, colorFunctions: 0, colorSteps: 0, outlineSteps: 0, meshRecords: 0, meshWork: 0,
       decoding: { bytes: 0, signal: this.signal } };
     this.stack = [];
     this.state = this.defaultState();
@@ -1205,6 +1212,7 @@ class ContentRenderer {
     this.resourceStack = [];
     this.activeForms = metrics.activeForms || new Set();
     this.patternBase = [1, 0, 0, 1, 0, 0];
+    this.textClip = null;
     this.resetPath();
     this.glyphWidths = new Map();
     this.patternMatrices = new WeakMap();
@@ -1220,6 +1228,7 @@ class ContentRenderer {
       strokeColorSpace: "DeviceGray",
       fillAlpha: 1,
       strokeAlpha: 1,
+      alphaIsShape: false,
       blendMode: "Normal",
       softMask: null,
       lineWidth: 1,
@@ -1259,6 +1268,9 @@ class ContentRenderer {
         continue;
       }
       this.chargeOperator();
+      if (this.knockoutGroup && (token.type === "image" || KNOCKOUT_COMPLEX_OPERATORS.has(token.value))) {
+        this.unsupported("Do/TransparencyKnockout");
+      }
       const task = token.type === "image" ? this.paintInlineImage(token.value) : this.applyOperator(token.value, operands);
       if (task) await task;
       operands.length = 0;
@@ -1358,8 +1370,11 @@ class ContentRenderer {
       case "BT":
         this.state.textMatrix = [1, 0, 0, 1, 0, 0];
         this.state.lineMatrix = [1, 0, 0, 1, 0, 0];
+        this.textClip = null;
         break;
       case "ET":
+        if (this.textClip?.path && !this.textClip.failed) this.context.clip(this.textClip.path);
+        this.textClip = null;
         break;
       case "Tf":
         this.state.fontName = operands[0];
@@ -1461,21 +1476,21 @@ class ContentRenderer {
         break;
       case "B":
         this.fill("nonzero", false);
-        this.stroke();
+        this.stroke(false);
         break;
       case "B*":
         this.fill("evenodd", false);
-        this.stroke();
+        this.stroke(false);
         break;
       case "b":
         this.path.closePath();
         this.fill("nonzero", false);
-        this.stroke();
+        this.stroke(false);
         break;
       case "b*":
         this.path.closePath();
         this.fill("evenodd", false);
-        this.stroke();
+        this.stroke(false);
         break;
       case "n":
         this.endPath();
@@ -1495,6 +1510,9 @@ class ContentRenderer {
     const text = operator === "Tj" || operator === "TJ" || operator === "'" || operator === "\"";
     const clip = text ? null : this.pendingClip, path = this.path;
     const bounds = text ? null : this.pathBounds;
+    const erasePath = this.knockoutGroup && ["f", "F", "f*"].includes(operator) &&
+      this.canKnockOutColor(this.state.fill) ? { path, rule: operator === "f*" ? "evenodd" : "nonzero" } : null;
+    if (this.knockoutGroup && !erasePath) this.unsupported("Do/TransparencyKnockout");
     let padding = 1;
     if (!text && "SsBb".includes(operator[0])) {
       const [a, b, c, d] = this.state.ctm;
@@ -1502,7 +1520,7 @@ class ContentRenderer {
     }
     if (!text) this.pendingClip = null;
     const drawn = await this.paintIsolated(() => this.applyOperator(operator, operands), this.state.softMask,
-      bounds?.map((value, index) => value + (index < 2 ? -padding : padding)));
+      bounds?.map((value, index) => value + (index < 2 ? -padding : padding)), { erasePath });
     if (!drawn) {
       if (text) throw new Error("Missing soft mask painting layer.");
       this.resetPath();
@@ -1566,10 +1584,14 @@ class ContentRenderer {
     this.context.translate(canvasX, canvasY);
     this.context.transform(textXAxisX / unitScale, textXAxisY / unitScale, -textYAxisX / unitScale, -textYAxisY / unitScale, 0, 0);
     this.context.scale(this.state.horizontalScale, 1);
+    const clipMatrix = this.state.textRenderingMode >= 4 ? new DOMMatrix([
+      this.state.horizontalScale * textXAxisX / unitScale, this.state.horizontalScale * textXAxisY / unitScale,
+      -textYAxisX / unitScale, -textYAxisY / unitScale, canvasX, canvasY,
+    ]) : null;
     let advance;
     let advanceIncludesSpacing = false;
-    if (font?.paintCodes || font?.embeddedOutlineUsable || glyphs.some((glyph) => Number.isFinite(glyph.width))) {
-      advance = this.paintGlyphRun(glyphs, unitScale, fontSize);
+    if (clipMatrix || font?.paintCodes || font?.embeddedOutlineUsable || glyphs.some((glyph) => Number.isFinite(glyph.width))) {
+      advance = this.paintGlyphRun(glyphs, unitScale, fontSize, clipMatrix);
       advanceIncludesSpacing = true;
     } else {
       const text = glyphs.map((glyph) => glyph.text).join("");
@@ -1650,7 +1672,7 @@ class ContentRenderer {
     }
   }
 
-  paintGlyphRun(glyphs, unitScale, fontSize) {
+  paintGlyphRun(glyphs, unitScale, fontSize, clipMatrix) {
     const font = this.currentFont();
     let x = 0;
     let batch = "";
@@ -1679,6 +1701,7 @@ class ContentRenderer {
       }
     };
     for (const glyph of glyphs) {
+      if (clipMatrix && !this.textClip?.failed) this.appendTextClip(font, glyph, x * unitScale, fontSize, clipMatrix);
       const latin = simpleCff && /^[A-Za-z]$/.test(glyph.paint);
       const advance = this.glyphAdvance(glyph, unitScale);
       const error = latin && canBatch && Number.isFinite(glyph.width) ?
@@ -1726,10 +1749,7 @@ class ContentRenderer {
     if (!outlineFont || !this.canPaintEmbeddedGlyph(font, outlineFont) || !Number.isFinite(glyph.code)) {
       return false;
     }
-    const outline = outlineFont.kind === "type1" ?
-      type1GlyphOutline(outlineFont, glyph.glyphName, () =>
-        this.pdf.limit("Render glyph outline steps", ++this.work.outlineSteps, this.pdf.limits.maxOutlineSteps)) :
-      glyphOutlineForGlyph(outlineFont, glyph);
+    const outline = this.glyphOutline(font, glyph);
     if (!outline) {
       if (outlineFont.kind === "type1") this.unsupported("Tf/Type1CharString");
       return false;
@@ -1738,9 +1758,6 @@ class ContentRenderer {
     const scale = fontSize / outlineFont.unitsPerEm;
     const mode = this.state.textRenderingMode;
     const paintMode = mode >= 4 ? mode - 4 : mode;
-    if (mode >= 4) {
-      this.unsupported("Tr/TextClip");
-    }
     this.context.beginPath();
     appendGlyphPath(this.context, outline, x, scale, fontSize, outlineFont);
     if (paintMode === 0 || paintMode === 2) {
@@ -1755,6 +1772,32 @@ class ContentRenderer {
     return true;
   }
 
+  glyphOutline(font, glyph, clipping = false) {
+    const outlineFont = font?.embeddedOutlineFont;
+    if (!outlineFont) return null;
+    const charge = (steps = 1) => this.pdf.limit("Render glyph outline steps", this.work.outlineSteps += steps, this.pdf.limits.maxOutlineSteps);
+    if (outlineFont.kind === "type1") return type1GlyphOutline(outlineFont, glyph.glyphName, charge);
+    return glyphOutlineForGlyph(outlineFont, glyph, clipping ? font.outlineGids?.get(glyph.code) : undefined, charge, clipping);
+  }
+
+  appendTextClip(font, glyph, x, fontSize, matrix) {
+    const outlineFont = font?.embeddedOutlineFont;
+    const outline = this.glyphOutline(font, glyph, true);
+    if (!outline) {
+      if (glyph.code === 32 && glyph.byteWidth === 1 && glyph.glyphName === "space") return;
+      this.textClip = { failed: true };
+      this.unsupported("Tr/TextClip");
+      return;
+    }
+    if (!outline.length && !outline.commands?.length) return;
+    const steps = outline.commands?.length ?? outline.reduce((n, contour) => n + contour.length, 0);
+    this.pdf.limit("Render glyph outline steps", this.work.outlineSteps += steps, this.pdf.limits.maxOutlineSteps);
+    const path = new Path2D();
+    appendGlyphPath(path, outline, x, fontSize / outlineFont.unitsPerEm, fontSize, outlineFont);
+    this.textClip ??= { path: new Path2D() };
+    this.textClip.path.addPath(path, matrix);
+  }
+
   canPaintEmbeddedGlyph(font, outlineFont) {
     if (outlineFont.kind === "type1") return font.embeddedOutlineUsable;
     if (ENABLE_EXPERIMENTAL_OUTLINES && this.fontMode === "embedded") {
@@ -1767,9 +1810,6 @@ class ContentRenderer {
     this.unsupportedDirectMask();
     const mode = this.state.textRenderingMode;
     const paintMode = mode >= 4 ? mode - 4 : mode;
-    if (mode >= 4) {
-      this.unsupported("Tr/TextClip");
-    }
     if (paintMode === 0 || paintMode === 2) {
       this.context.fillText(text, x, y);
     }
@@ -1915,12 +1955,13 @@ class ContentRenderer {
   }
 
   async paintShadingContent(name) {
-    const shading = this.pdf.resolve(this.pdf.resolve(this.resources?.Shading)?.[name]);
-    await this.drawShading(shading);
+    const reference = this.pdf.resolve(this.resources?.Shading)?.[name];
+    await this.drawShading(this.pdf.resolve(reference), reference);
   }
 
-  async drawShading(shading) {
+  async drawShading(shading, reference) {
     if (shading?.ShadingType === 1) return this.drawFunctionShading(shading);
+    if ([4, 5, 6, 7].includes(shading?.ShadingType)) return this.drawMeshShading(shading, reference);
     const radial = shading?.ShadingType === 3;
     const coordinates = this.pdf.resolve(shading?.Coords);
     if (!shading || ![2, 3].includes(shading.ShadingType) || !Array.isArray(coordinates) ||
@@ -2017,6 +2058,54 @@ class ContentRenderer {
     }
   }
 
+  async drawMeshShading(shading, reference) {
+    const pdf = this.pdf;
+    const object = pdf.objectFor(reference);
+    const color = await this.vectorColor(pdf.resolve(shading.ColorSpace));
+    if (!object?.stream || !color) {
+      this.unsupported(color ? "sh/MeshData" : "sh/ColorSpace");
+      return;
+    }
+    const evaluate = shading.Function ? await this.colorFunction(shading.Function, 1) : null;
+    if (shading.Function && !evaluate) {
+      this.unsupported("sh/Function");
+      return;
+    }
+    const device = this.context.getTransform().multiply(new DOMMatrix(this.canvasMatrix()));
+    let mesh;
+    try {
+      const bytes = await pdf.decodeStream(object.stream.bytes, shading, pdf.limits.maxDecodedStreamBytes, this.work.decoding);
+      mesh = readMesh(bytes, {
+        type: shading.ShadingType,
+        coordinateBits: pdf.resolve(shading.BitsPerCoordinate),
+        componentBits: pdf.resolve(shading.BitsPerComponent),
+        flagBits: pdf.resolve(shading.BitsPerFlag),
+        decode: pdf.resolve(shading.Decode),
+        columns: pdf.resolve(shading.VerticesPerRow),
+        components: evaluate ? 1 : color.ranges.length / 2,
+      }, (x, y) => [device.a * x + device.c * y + device.e, device.b * x + device.d * y + device.f],
+      () => pdf.limit("Render mesh records", ++this.work.meshRecords, pdf.limits.maxMeshRecords));
+    } catch (error) {
+      if (error instanceof PdfLimitError || this.signal.aborted) throw error;
+      this.unsupported("sh/MeshData");
+      return;
+    }
+    const raster = this.shadingRaster(mesh.bounds, 524_288, 2048);
+    if (!raster) return;
+    const { pixels, ...layout } = raster;
+    const ok = rasterizeMesh(mesh, { ...layout, width: pixels.width, height: pixels.height, data: pixels.data },
+      (samples) => color.convert(...(evaluate ? evaluate(samples[0]) : samples)),
+      (work) => {
+        assertNotAborted(this.signal);
+        pdf.limit("Render mesh pixel work", this.work.meshWork += work, pdf.limits.maxMeshPixelWork);
+      });
+    if (!ok) {
+      this.unsupported("sh/ColorSpace");
+      return;
+    }
+    this.paintShadingRaster(raster, shading);
+  }
+
   async drawFunctionShading(shading) {
     const domain = this.pdf.resolve(shading.Domain) ?? [0, 1, 0, 1];
     const matrix = this.pdf.resolve(shading.Matrix) ?? [1, 0, 0, 1, 0, 0];
@@ -2038,25 +2127,16 @@ class ContentRenderer {
     if (!Number.isFinite(inverse.a)) return;
     const [x0, x1, y0, y1] = domain;
     const corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(([x, y]) => device.transformPoint({ x, y }));
-    const left = Math.max(0, Math.floor(Math.min(...corners.map((point) => point.x))));
-    const top = Math.max(0, Math.floor(Math.min(...corners.map((point) => point.y))));
-    const right = Math.min(context.canvas.width, Math.ceil(Math.max(...corners.map((point) => point.x))));
-    const bottom = Math.min(context.canvas.height, Math.ceil(Math.max(...corners.map((point) => point.y))));
-    const width = right - left, height = bottom - top;
-    if (!(width > 0) || !(height > 0)) return;
-    const step = Math.max(1, Math.sqrt(width * height / 32_768), width / 512, height / 512);
-    const rasterWidth = Math.ceil(width / step), rasterHeight = Math.ceil(height / step);
-    const rasterPixels = rasterWidth * rasterHeight;
-    this.pdf.limit("Shading raster pixels", rasterPixels, this.pdf.limits.maxTransparencyPixels);
-    this.pdf.limit("Active transparency pixels", this.transparencyBudget.pixels + rasterPixels, this.pdf.limits.maxActiveTransparencyPixels);
-    this.work.patternPixels += rasterPixels;
-    this.pdf.limit("Render shading pixels", this.work.patternPixels, this.pdf.limits.maxRenderPatternPixels);
-    const pixels = new ImageData(rasterWidth, rasterHeight);
-    const sx = width / rasterWidth, sy = height / rasterHeight;
-    for (let y = 0, offset = 0; y < rasterHeight; y++) {
+    const layout = this.shadingRaster([
+      Math.min(...corners.map((point) => point.x)), Math.min(...corners.map((point) => point.y)),
+      Math.max(...corners.map((point) => point.x)), Math.max(...corners.map((point) => point.y)),
+    ], 32_768, 512);
+    if (!layout) return;
+    const { pixels, left, top, sx, sy } = layout;
+    for (let y = 0, offset = 0; y < pixels.height; y++) {
       assertNotAborted(this.signal);
       const sampleY = top + (y + 0.5) * sy;
-      for (let x = 0; x < rasterWidth; x++, offset += 4) {
+      for (let x = 0; x < pixels.width; x++, offset += 4) {
         const sampleX = left + (x + 0.5) * sx;
         const u = inverse.a * sampleX + inverse.c * sampleY + inverse.e;
         const v = inverse.b * sampleX + inverse.d * sampleY + inverse.f;
@@ -2071,7 +2151,27 @@ class ContentRenderer {
         pixels.data[offset + 3] = rgb[3] ?? 255;
       }
     }
-    const raster = createCanvas(rasterWidth, rasterHeight);
+    this.paintShadingRaster(layout, shading, corners);
+  }
+
+  shadingRaster([x0, y0, x1, y1], samples, axis) {
+    const left = Math.max(0, Math.floor(x0)), top = Math.max(0, Math.floor(y0));
+    const width = Math.min(this.context.canvas.width, Math.ceil(x1)) - left;
+    const height = Math.min(this.context.canvas.height, Math.ceil(y1)) - top;
+    if (!(width > 0) || !(height > 0)) return null;
+    const step = Math.max(1, Math.sqrt(width * height / samples), width / axis, height / axis);
+    const rasterWidth = Math.ceil(width / step), rasterHeight = Math.ceil(height / step);
+    const area = rasterWidth * rasterHeight;
+    this.pdf.limit("Shading raster pixels", area, this.pdf.limits.maxTransparencyPixels);
+    this.pdf.limit("Active transparency pixels", this.transparencyBudget.pixels + area, this.pdf.limits.maxActiveTransparencyPixels);
+    this.work.patternPixels += area;
+    this.pdf.limit("Render shading pixels", this.work.patternPixels, this.pdf.limits.maxRenderPatternPixels);
+    return { pixels: new ImageData(rasterWidth, rasterHeight), left, top, width, height, sx: width / rasterWidth, sy: height / rasterHeight };
+  }
+
+  paintShadingRaster({ pixels, left, top, width, height }, shading, corners) {
+    const context = this.context;
+    const raster = createCanvas(pixels.width, pixels.height);
     const layer = raster.getContext("2d");
     if (!layer) throw new Error("Could not allocate PDF shading raster context.");
     layer.putImageData(pixels, 0, 0);
@@ -2080,11 +2180,13 @@ class ContentRenderer {
       const box = orderedBox(numericArray(this.pdf.resolve(shading.BBox)));
       if (box) this.clipBox(box);
       context.resetTransform();
-      const clip = new Path2D();
-      clip.moveTo(corners[0].x, corners[0].y);
-      for (const point of corners.slice(1)) clip.lineTo(point.x, point.y);
-      clip.closePath();
-      context.clip(clip);
+      if (corners) {
+        const clip = new Path2D();
+        clip.moveTo(corners[0].x, corners[0].y);
+        for (const point of corners.slice(1)) clip.lineTo(point.x, point.y);
+        clip.closePath();
+        context.clip(clip);
+      }
       context.imageSmoothingEnabled = true;
       context.globalAlpha = this.state.fillAlpha;
       context.drawImage(raster, left, top, width, height);
@@ -2118,9 +2220,18 @@ class ContentRenderer {
     const toPage = pageMatrix.multiply(new DOMMatrix(multiplyMatrix(this.patternBase, matrix)));
     const density = Math.max(1, Math.hypot(toPage.a, toPage.b), Math.hypot(toPage.c, toPage.d)) * this.pixelRatio;
     const width = Math.ceil(xStep * density), height = Math.ceil(yStep * density);
-    const paintWidth = Math.max(xStep, box[2] - box[0]), paintHeight = Math.max(yStep, box[3] - box[1]);
-    const paintColumns = Math.ceil(paintWidth / xStep), paintRows = Math.ceil(paintHeight / yStep);
+    const boxWidth = box[2] - box[0], boxHeight = box[3] - box[1];
+    if (!(boxWidth > 0) || !(boxHeight > 0)) {
+      this.state[channel] = "transparent";
+      return;
+    }
+    const paintColumns = Math.max(1, Math.ceil(boxWidth / xStep));
+    const paintRows = Math.max(1, Math.ceil(boxHeight / yStep));
     const overlaps = paintColumns > 1 || paintRows > 1;
+    const sparse = !overlaps && (Math.max(width, height) > this.pdf.limits.maxPageDimensionPx ||
+      width * height > this.pdf.limits.maxTransparencyPixels);
+    const paintWidth = sparse ? boxWidth : Math.max(xStep, boxWidth);
+    const paintHeight = sparse ? boxHeight : Math.max(yStep, boxHeight);
     const tileWidth = Math.ceil(paintWidth * density), tileHeight = Math.ceil(paintHeight * density);
     const pixels = tileWidth * tileHeight + (overlaps ? width * height : 0);
     if (paintColumns * paintRows > 64) {
@@ -2147,6 +2258,10 @@ class ContentRenderer {
     this.transparencyBudget.pixels += pixels;
     try {
       await renderer.paintFormXObject(pattern);
+      if (sparse) {
+        this.state[channel] = this.sparseTilingPattern(canvas, toPage, box, xStep, yStep) ?? "transparent";
+        return;
+      }
       let cell = canvas;
       if (overlaps) {
         cell = createCanvas(width, height);
@@ -2170,6 +2285,46 @@ class ContentRenderer {
     }
   }
 
+  sparseTilingPattern(tile, toPage, box, xStep, yStep) {
+    const context = this.context, view = context.getTransform();
+    const device = view.multiply(toPage), inverse = device.inverse();
+    if (!Number.isFinite(inverse.a)) return null;
+    const corners = [[0, 0], [context.canvas.width, 0], [0, context.canvas.height], [context.canvas.width, context.canvas.height]]
+      .map(([x, y]) => inverse.transformPoint({ x, y }));
+    const columns = corners.map((point) => point.x), rows = corners.map((point) => point.y);
+    const firstX = Math.floor((Math.min(...columns) - box[2]) / xStep) + 1;
+    const lastX = Math.ceil((Math.max(...columns) - box[0]) / xStep) - 1;
+    const firstY = Math.floor((Math.min(...rows) - box[3]) / yStep) + 1;
+    const lastY = Math.ceil((Math.max(...rows) - box[1]) / yStep) - 1;
+    if (![firstX, lastX, firstY, lastY].every(Number.isSafeInteger) ||
+        (lastX - firstX + 1) * (lastY - firstY + 1) > 256) {
+      this.unsupported("scn/PatternRepeatLimit");
+      return null;
+    }
+    if (firstX > lastX || firstY > lastY) return null;
+    const layer = this.transparencyLayer();
+    try {
+      this.work.patternPixels += layer.width * layer.height;
+      this.pdf.limit("Render pattern pixels", this.work.patternPixels, this.pdf.limits.maxRenderPatternPixels);
+      layer.context.setTransform(device);
+      layer.context.scale(1, -1);
+      for (let y = firstY; y <= lastY; y++) {
+        for (let x = firstX; x <= lastX; x++) {
+          this.chargeOperator();
+          layer.context.drawImage(tile, box[0] + x * xStep, -box[3] - y * yStep, box[2] - box[0], box[3] - box[1]);
+        }
+      }
+      const style = context.createPattern(layer.canvas, "no-repeat");
+      if (!style) throw new Error("Could not create clipped PDF tiling pattern.");
+      const transform = view.inverse();
+      style.setTransform(transform);
+      this.patternMatrices.set(style, transform);
+      return style;
+    } finally {
+      layer.release();
+    }
+  }
+
   async setShadingPattern(channel, dictionary, matrix) {
     const layer = this.transparencyLayer();
     this.work.patternPixels += layer.canvas.width * layer.canvas.height;
@@ -2184,7 +2339,7 @@ class ContentRenderer {
       renderer.unsupportedOperators = this.unsupportedOperators;
       renderer.state.ctm = multiplyMatrix(this.patternBase, matrix);
       if (dictionary.ExtGState) this.unsupported("scn/ShadingPatternExtGState");
-      await renderer.drawShading(this.pdf.resolve(dictionary.Shading));
+      await renderer.drawShading(this.pdf.resolve(dictionary.Shading), dictionary.Shading);
       const pattern = this.context.createPattern(layer.canvas, "no-repeat");
       if (!pattern) throw new Error("Could not create PDF shading pattern.");
       const transform = new DOMMatrix([1 / this.pixelRatio, 0, 0, 1 / this.pixelRatio,
@@ -2208,6 +2363,9 @@ class ContentRenderer {
     }
     if (typeof graphicsState.CA === "number") {
       this.state.strokeAlpha = graphicsState.CA;
+    }
+    if (typeof graphicsState.AIS === "boolean") {
+      this.state.alphaIsShape = graphicsState.AIS;
     }
     if (graphicsState.BM) {
       const mode = (Array.isArray(graphicsState.BM) ? graphicsState.BM : [graphicsState.BM])
@@ -2262,6 +2420,7 @@ class ContentRenderer {
       return;
     }
     if (dictionary.Subtype === "Image") {
+      if (this.knockoutGroup) this.unsupported("Do/TransparencyKnockout");
       if (this.glyphProcedure?.uncolored && !dictionary.ImageMask) {
         this.unsupported("d1/ColorImage");
         return;
@@ -2332,41 +2491,94 @@ class ContentRenderer {
     const transform = numericArray(this.pdf.resolve(dictionary.Matrix));
     const matrix = transform?.length === 6 ? multiplyMatrix(this.state.ctm, transform) : this.state.ctm;
     const bounds = this.objectBounds(box, matrix);
-    const backdrop = group?.S === "Transparency" && group.I !== true && group.K !== true && !mask &&
+    const isolated = group?.S === "Transparency" && group.I === true;
+    const childShape = this.knockoutGroup && isolated && !mask &&
+      this.canKnockOutColor(this.state.fill) && this.canKnockOutColor(this.state.stroke) &&
+      this.isVectorShape(tokens, this.pdf.resolve(dictionary.Resources) || this.resources);
+    if (this.knockoutGroup && !childShape) this.unsupported("Do/TransparencyKnockout");
+    const backdrop = group?.S === "Transparency" && !isolated && group.K !== true && !mask &&
       [undefined, "DeviceRGB"].includes(this.pdf.resolve(group.CS)) &&
       !this.activeMaskKey && this.opaqueBackdrop && ["Normal", "Compatible"].includes(this.state.blendMode);
     if (group?.S === "Transparency") {
-      if (group.I !== true && !backdrop) this.unsupported("Do/TransparencyNonIsolated");
-      if (group.K === true) this.unsupported("Do/TransparencyKnockout");
+      if (!isolated && !backdrop) this.unsupported("Do/TransparencyNonIsolated");
+      if (group.K === true && !isolated) this.unsupported("Do/TransparencyKnockout");
     }
     const draw = async () => {
       const outerState = this.state;
-      if (backdrop) this.state = { ...outerState, fillAlpha: 1, strokeAlpha: 1, softMask: null };
+      if (backdrop || isolated) {
+        this.state = { ...outerState, fillAlpha: 1, strokeAlpha: 1, softMask: null, blendMode: "Normal" };
+      }
       if (group?.S === "Transparency" && group.I !== true) this.nonIsolatedGroupDepth += 1;
       try {
-        await this.paintFormContent(dictionary, tokens);
+        await this.paintFormContent(dictionary, tokens, isolated && group.K === true);
       } finally {
         if (group?.S === "Transparency" && group.I !== true) this.nonIsolatedGroupDepth -= 1;
-        if (backdrop) this.state = outerState;
+        if (backdrop || isolated) this.state = outerState;
       }
     };
     if (backdrop) {
-      await this.paintIsolated(draw, null, bounds, this.state.fillAlpha);
-    } else if (group?.S === "Transparency" && group.I === true || mask) {
-      await this.paintIsolated(draw, mask, bounds);
+      await this.paintIsolated(draw, null, bounds, { backdrop: true, opacity: this.state.fillAlpha });
+    } else if (isolated || mask) {
+      await this.paintIsolated(draw, mask, bounds, {
+        opacity: isolated ? this.state.fillAlpha : undefined,
+        shape: childShape ? (layer) => this.renderVectorShape(layer, dictionary, tokens) : null,
+      });
     } else {
       await draw();
     }
   }
 
-  async paintFormContent(dictionary, tokens) {
+  isVectorShape(tokens, resources) {
+    let name;
+    for (const token of tokens) {
+      if (token.type === "value") {
+        name = token.value;
+      } else if (token.type === "operator" && token.value === "gs") {
+        if (typeof name !== "string") return false;
+        const state = this.pdf.resolve(this.pdf.resolve(resources?.ExtGState)?.[name]);
+        const smask = this.pdf.resolve(state?.SMask), blend = this.pdf.resolve(state?.BM);
+        if (!state || this.pdf.resolve(state.AIS) === true || smask && smask !== "None" ||
+            blend && !["Normal", "Compatible"].includes(blend)) return false;
+      } else if (token.type !== "operator" || !VECTOR_SHAPE_OPERATORS.has(token.value)) {
+        return false;
+      }
+      if (token.type === "operator") name = undefined;
+    }
+    return true;
+  }
+
+  async renderVectorShape(layer, dictionary, tokens) {
+    const shape = this.transparencyLayer(layer);
+    try {
+      const renderer = new ContentRenderer(this.pdf, this.page, shape.context, {
+        scale: this.scale, width: this.pageWidth, height: this.pageHeight, boxWidth: this.pageBoxWidth,
+        boxHeight: this.pageBoxHeight, rotation: this.rotation, originX: this.originX, originY: this.originY,
+        pixelRatio: this.pixelRatio, signal: this.signal, transparencyBudget: this.transparencyBudget,
+        work: this.work, activeForms: this.activeForms, layerX: layer.x, layerY: layer.y, opaqueBackdrop: false,
+      });
+      renderer.state = { ...this.state, fill: "#000", stroke: "#000", blendMode: "Normal", softMask: null };
+      renderer.resources = this.resources;
+      renderer.shapeOnly = true;
+      await renderer.paintFormContent(dictionary, tokens);
+      return shape;
+    } catch (error) {
+      shape.release();
+      throw error;
+    }
+  }
+
+  async paintFormContent(dictionary, tokens, knockout = false) {
     this.context.save();
     this.resourceStack.push(this.resources);
     const previousState = { ...this.state };
     const previousPath = [this.path, this.pendingClip, this.currentPoint, this.currentSubpathStart, this.pathBounds];
     const previousStack = this.stack;
     const previousPatternBase = this.patternBase;
+    const previousTextClip = this.textClip;
+    const previousKnockout = this.knockoutGroup;
     this.stack = [];
+    this.textClip = null;
+    this.knockoutGroup = knockout;
     this.resetPath();
     try {
       this.resources = this.pdf.resolve(dictionary.Resources) || this.resources;
@@ -2380,6 +2592,8 @@ class ContentRenderer {
       this.clearStack();
       this.stack = previousStack;
       this.patternBase = previousPatternBase;
+      this.textClip = previousTextClip;
+      this.knockoutGroup = previousKnockout;
       [this.path, this.pendingClip, this.currentPoint, this.currentSubpathStart, this.pathBounds] = previousPath;
       this.state = previousState;
       this.resources = this.resourceStack.pop();
@@ -2426,7 +2640,7 @@ class ContentRenderer {
     } };
   }
 
-  async paintIsolated(draw, mask, bounds, backdropAlpha = null) {
+  async paintIsolated(draw, mask, bounds, { backdrop = false, opacity, erasePath, shape } = {}) {
     const parent = this.context;
     const oldX = this.layerX, oldY = this.layerY, opaqueBackdrop = this.opaqueBackdrop;
     const ratio = this.pixelRatio;
@@ -2438,8 +2652,10 @@ class ContentRenderer {
     if (width <= 0 || height <= 0) return false;
     const layer = this.transparencyLayer({ x, y, width, height });
     const previousMaskKey = this.activeMaskKey;
+    const previousKnockout = this.knockoutGroup;
+    let shapeLayer;
     try {
-      if (backdropAlpha !== null) {
+      if (backdrop) {
         layer.context.save();
         layer.context.resetTransform();
         layer.context.drawImage(parent.canvas, x - oldX, y - oldY, width, height, 0, 0, width, height);
@@ -2448,7 +2664,8 @@ class ContentRenderer {
       this.context = layer.context;
       this.layerX = x;
       this.layerY = y;
-      this.opaqueBackdrop = backdropAlpha !== null;
+      this.opaqueBackdrop = backdrop;
+      this.knockoutGroup = false;
       if (mask) this.activeMaskKey = softMaskKey(mask);
       await draw();
       this.context = parent;
@@ -2456,11 +2673,24 @@ class ContentRenderer {
       this.layerY = oldY;
       this.opaqueBackdrop = opaqueBackdrop;
       this.activeMaskKey = previousMaskKey;
+      this.knockoutGroup = previousKnockout;
       if (mask) await this.applySoftMask(layer, mask);
+      if (shape) shapeLayer = await shape(layer);
       parent.save();
+      if (erasePath) {
+        parent.globalAlpha = 1;
+        parent.globalCompositeOperation = "destination-out";
+        parent.fillStyle = "#000";
+        parent.fill(erasePath.path, erasePath.rule);
+      }
       parent.setTransform(1, 0, 0, 1, 0, 0);
-      parent.globalCompositeOperation = CANVAS_BLEND_MODES[this.state.blendMode];
-      if (backdropAlpha !== null) parent.globalAlpha = backdropAlpha;
+      if (shapeLayer) {
+        parent.globalAlpha = 1;
+        parent.globalCompositeOperation = "destination-out";
+        parent.drawImage(shapeLayer.canvas, x - oldX, y - oldY);
+      }
+      parent.globalCompositeOperation = erasePath || shapeLayer ? "lighter" : CANVAS_BLEND_MODES[this.state.blendMode];
+      parent.globalAlpha = opacity ?? 1;
       parent.drawImage(layer.canvas, x - oldX, y - oldY);
       parent.restore();
       return true;
@@ -2470,6 +2700,8 @@ class ContentRenderer {
       this.layerX = oldX;
       this.layerY = oldY;
       this.opaqueBackdrop = opaqueBackdrop;
+      this.knockoutGroup = previousKnockout;
+      shapeLayer?.release();
       layer.release();
     }
   }
@@ -2498,6 +2730,7 @@ class ContentRenderer {
       renderer.state.ctm = mask.ctm;
       renderer.state.softMask = null;
       renderer.state.blendMode = "Normal";
+      renderer.state.fillAlpha = renderer.state.strokeAlpha = 1;
       renderer.resources = this.resources;
       await renderer.paintFormXObject(form);
       for (const [operator, count] of renderer.unsupportedOperators || []) {
@@ -2801,11 +3034,38 @@ class ContentRenderer {
     return [...this.pageVector(a, b), ...this.pageVector(c, d), ...this.pagePoint(x, y)];
   }
 
-  stroke() {
+  canKnockOutColor(style) {
+    return typeof style === "string" && style !== "transparent" && !this.state.alphaIsShape &&
+      ["Normal", "Compatible"].includes(this.state.blendMode);
+  }
+
+  knockOutPath(style, colorProperty, paint) {
+    if (style === "transparent") return;
+    if (!this.canKnockOutColor(style) || this.state.softMask) {
+      this.unsupported("Do/TransparencyKnockout");
+      return;
+    }
+    this.chargeOperator();
+    const context = this.context;
+    context.save();
+    try {
+      context.globalCompositeOperation = "destination-out";
+      context.globalAlpha = 1;
+      context[colorProperty] = "#000";
+      paint();
+    } finally {
+      context.restore();
+    }
+    // At partially covered edges, the surviving backdrop is already attenuated
+    // by the object's shape. Add the source contribution without attenuating it twice.
+    context.globalCompositeOperation = "lighter";
+  }
+
+  stroke(knockout = true) {
     this.unsupportedDirectMask();
     this.context.save();
     this.context.strokeStyle = this.state.stroke;
-    this.context.globalAlpha = this.state.strokeAlpha;
+    this.context.globalAlpha = this.shapeOnly ? 1 : this.state.strokeAlpha;
     const coefficients = this.canvasMatrix();
     const [a, b, c, d] = coefficients;
     const squared = a * a + b * b;
@@ -2831,6 +3091,7 @@ class ContentRenderer {
     const patternMatrix = transformed ? this.patternMatrices.get(pattern) : null;
     if (patternMatrix) pattern.setTransform(inverse.multiply(patternMatrix));
     try {
+      if (knockout && this.knockoutGroup) this.knockOutPath(pattern, "strokeStyle", () => this.context.stroke(path));
       this.context.stroke(path);
     } finally {
       if (patternMatrix) pattern.setTransform(patternMatrix);
@@ -2843,7 +3104,8 @@ class ContentRenderer {
     this.unsupportedDirectMask();
     this.context.save();
     this.context.fillStyle = this.state.fill;
-    this.context.globalAlpha = this.state.fillAlpha;
+    this.context.globalAlpha = this.shapeOnly ? 1 : this.state.fillAlpha;
+    if (clearPath && this.knockoutGroup) this.knockOutPath(this.state.fill, "fillStyle", () => this.context.fill(this.path, rule));
     this.context.fill(this.path, rule);
     this.context.restore();
     if (clearPath) {
@@ -2952,10 +3214,11 @@ function evictImage(pdf, entry) {
 }
 
 async function imageBitmapForXObject(renderer, object, filters, resize) {
+  const smoothing = imageSmoothingFor(renderer, object.value);
   const native = nativeImageFormat(filters);
   if (native) {
     const colorSpace = renderer.pdf.resolveImageColorSpace(object.value.ColorSpace, renderer.resources);
-    const pdf = renderer.pdf, smoothing = pdf.resolve(object.value.Interpolate) === true;
+    const pdf = renderer.pdf;
     const model = Array.isArray(colorSpace) && colorSpace[0] === "ICCBased" ? await embeddedImageColor(renderer, colorSpace) : null;
     if (Array.isArray(colorSpace) && colorSpace[0] === "ICCBased" && !model) renderer.unsupported("Do/NativeImageICCProfile");
     const components = model ? model.ranges.length / 2 : colorSpace === "DeviceGray" ? 1 : colorSpace === "DeviceRGB" ? 3 : 0;
@@ -3008,11 +3271,20 @@ async function imageBitmapForXObject(renderer, object, filters, resize) {
     if (imageData) {
       return {
         bitmap: await createImageBitmap(imageData),
-        smoothing: renderer.pdf.resolve(object.value.Interpolate) === true,
+        smoothing,
       };
     }
   }
   return null;
+}
+
+function imageSmoothingFor(renderer, dictionary) {
+  const pdf = renderer.pdf, interpolate = pdf.resolve(dictionary.Interpolate);
+  if (typeof interpolate === "boolean") return interpolate;
+  const space = pdf.resolveImageColorSpace(dictionary.ColorSpace, renderer.resources);
+  // Auto-filter minified continuous-tone images, not stencils or palettes.
+  return space === "DeviceRGB" && pdf.resolve(dictionary.BitsPerComponent) === 8 &&
+    dictionary.Mask == null ? undefined : false;
 }
 
 function nativeImageFormat(filters) {
@@ -3188,7 +3460,10 @@ function drawUnitImage(renderer, image, options = {}) {
   const [xA, xB] = renderer.pageVector(a, b);
   const [yA, yB] = renderer.pageVector(c, d);
   renderer.context.save();
-  renderer.context.imageSmoothingEnabled = options.smoothing !== false;
+  const minified = options.smoothing === undefined &&
+    Math.hypot(xA, xB) * renderer.pixelRatio <= image.width * 0.75 &&
+    Math.hypot(yA, yB) * renderer.pixelRatio <= image.height * 0.75;
+  renderer.context.imageSmoothingEnabled = options.smoothing === true || minified;
   renderer.context.globalAlpha = renderer.state.fillAlpha;
   renderer.context.transform(xA, xB, yA, yB, canvasX, canvasY);
   renderer.context.transform(1, 0, 0, -1, 0, 1);
@@ -3989,8 +4264,11 @@ function decodeRunLength(bytes, maxBytes = DEFAULT_SECURITY_LIMITS.maxDecodedStr
 
 function bytesToBinaryString(bytes) {
   const chunks = [];
-  for (let index = 0; index < bytes.length; index += 0x8000) {
-    chunks.push(String.fromCharCode(...bytes.subarray(index, index + 0x8000)));
+  const native = typeof bytes.toBase64 === "function" && typeof atob === "function";
+  const block = native ? 0x100000 : 0x8000;
+  for (let index = 0; index < bytes.length; index += block) {
+    const chunk = bytes.subarray(index, index + block);
+    chunks.push(native ? atob(chunk.toBase64()) : String.fromCharCode(...chunk));
   }
   return chunks.join("");
 }
@@ -5087,6 +5365,7 @@ async function installEmbeddedBrowserFont(pdf, embedded, metrics, toUnicode, fon
     const mappings = embedded.format === "truetype" ?
       await trueTypeGlyphMapping(pdf, embedded.outlineFont, font, descendantFont, metrics, budget) :
       cffGlyphMapping(embedded.outlineFont, metrics);
+    embedded.outlineGids = mappings;
     const { cmap, paintCodes } = browserGlyphMapping(mappings, toUnicode, metrics);
     const fontBytes = embedded.format === "truetype"
       ? buildOpenTypeTrueTypeFont(embedded.outlineFont, cmap, embedded.family)
@@ -5688,27 +5967,33 @@ function cffSubrBias(count) {
   return count < 1240 ? 107 : count < 33900 ? 1131 : 32768;
 }
 
-function cffGlyphOutlineForName(font, glyphName) {
-  const glyphIndex = font.nameToGlyph.get(glyphName);
+function cffGlyphOutline(font, glyphIndex, charge) {
   if (!Number.isFinite(glyphIndex)) {
     return null;
   }
-  if (!font.glyphCache.has(glyphIndex)) {
-    font.glyphCache.set(glyphIndex, parseType2CharString(font, glyphIndex));
-  }
-  return font.glyphCache.get(glyphIndex);
+  if (font.glyphCache.has(glyphIndex)) return font.glyphCache.get(glyphIndex);
+  const outline = parseType2CharString(font, glyphIndex, charge);
+  if (font.glyphCache.size < 64) font.glyphCache.set(glyphIndex, outline);
+  return outline;
 }
 
-function parseType2CharString(font, glyphIndex) {
-  const commands = [];
-  const state = { x: 0, y: 0, stack: [], stems: 0, commands };
+function parseType2CharString(font, glyphIndex, charge) {
+  const state = { x: 0, y: 0, stack: [], stems: 0, commands: [], charge, remaining: 8192, invalid: false };
   interpretType2Bytes(font, font.charStrings[glyphIndex], state, 0);
-  return commands.length ? { commands } : null;
+  return state.invalid ? null : { commands: state.commands };
 }
 
 function interpretType2Bytes(font, bytes, state, depth) {
-  if (!bytes || depth > 10) return;
-  for (let offset = 0; offset < bytes.length;) {
+  if (!bytes || depth > 10) {
+    state.invalid = true;
+    return;
+  }
+  for (let offset = 0; offset < bytes.length && !state.invalid;) {
+    state.charge();
+    if (--state.remaining < 0 || state.stack.length > 48) {
+      state.invalid = true;
+      return;
+    }
     const byte = bytes[offset++];
     if (byte >= 32 || byte === 28 || byte === 255) {
       const parsed = readType2Number(bytes, offset - 1);
@@ -5965,56 +6250,68 @@ function parseCmapFormat4(bytes, offset) {
   return map;
 }
 
-function glyphOutlineForCode(font, code) {
-  const glyphIndex = font.cmap.get(code);
-  if (!Number.isFinite(glyphIndex)) {
-    return null;
-  }
-  if (!font.glyphCache.has(glyphIndex)) {
-    font.glyphCache.set(glyphIndex, parseGlyphOutline(font, glyphIndex));
-  }
-  return font.glyphCache.get(glyphIndex);
-}
-
-function glyphOutlineForGlyph(font, glyph) {
+function glyphOutlineForGlyph(font, glyph, mapped, charge, clipping) {
   if (font.kind === "cff") {
-    return ENABLE_EXPERIMENTAL_OUTLINES && glyph.glyphName ? cffGlyphOutlineForName(font, glyph.glyphName) : null;
+    // CID CFF can select a different local subroutine set for each glyph.
+    return font.cidKeyed ? null : cffGlyphOutline(font, mapped ?? font.nameToGlyph.get(glyph.glyphName), charge);
   }
-  return glyphOutlineForCode(font, glyph.code);
+  const glyphIndex = mapped ?? font.cmap.get(glyph.code);
+  if (!Number.isInteger(glyphIndex)) return null;
+  if (!clipping) {
+    const location = glyphLocation(font, glyphIndex);
+    const glyf = font.tables.get("glyf");
+    if (!location || location.end - location.start < 10 || location.end > glyf.length ||
+        readInt16(font.bytes, glyf.offset + location.start) <= 0) return null;
+  }
+  if (font.glyphCache.has(glyphIndex)) return font.glyphCache.get(glyphIndex);
+  const outline = parseGlyphOutline(font, glyphIndex, charge, new Set());
+  if (font.glyphCache.size < 64) font.glyphCache.set(glyphIndex, outline);
+  return outline;
 }
 
-function parseGlyphOutline(font, glyphIndex) {
+function parseGlyphOutline(font, glyphIndex, charge, active) {
+  if (active.has(glyphIndex) || active.size >= 12) return null;
   const location = glyphLocation(font, glyphIndex);
-  if (!location || location.start === location.end) {
-    return null;
+  const glyf = font.tables.get("glyf");
+  if (!location || location.end < location.start || location.end > glyf.length ||
+      glyf.offset + location.end > font.bytes.length) return null;
+  if (location.start === location.end) return [];
+  const bytes = font.bytes.subarray(glyf.offset + location.start, glyf.offset + location.end);
+  if (bytes.length < 10) return null;
+  const contourCount = readInt16(bytes, 0);
+  if (contourCount < 0) {
+    active.add(glyphIndex);
+    try { return compositeGlyphOutline(font, bytes, charge, active); }
+    finally { active.delete(glyphIndex); }
   }
-  const bytes = font.bytes;
-  const glyphOffset = font.tables.get("glyf").offset + location.start;
-  const contourCount = readInt16(bytes, glyphOffset);
-  if (contourCount <= 0) {
-    return null;
-  }
+  if (!contourCount) return [];
+  let offset = 10 + contourCount * 2;
+  if (offset + 2 > bytes.length) return null;
   const contourEnds = [];
   for (let contourIndex = 0; contourIndex < contourCount; contourIndex += 1) {
-    contourEnds.push(readUint16(bytes, glyphOffset + 10 + contourIndex * 2));
+    const end = readUint16(bytes, 10 + contourIndex * 2);
+    if (end <= (contourEnds.at(-1) ?? -1)) return null;
+    contourEnds.push(end);
   }
   const pointCount = contourEnds.at(-1) + 1;
-  let offset = glyphOffset + 10 + contourCount * 2;
+  if (pointCount > 8192) return null;
+  charge(pointCount);
   offset += 2 + readUint16(bytes, offset);
   const flags = [];
   while (flags.length < pointCount) {
+    if (offset >= bytes.length) return null;
     const flag = bytes[offset++];
     flags.push(flag);
     if (flag & 8) {
       const repeat = bytes[offset++];
-      for (let repeatIndex = 0; repeatIndex < repeat; repeatIndex += 1) {
-        flags.push(flag);
-      }
+      if (repeat === undefined || flags.length + repeat > pointCount) return null;
+      for (let i = 0; i < repeat; i++) flags.push(flag);
     }
   }
   const xs = readGlyphCoordinates(bytes, flags, offset, 2, 16);
-  offset = xs.offset;
-  const ys = readGlyphCoordinates(bytes, flags, offset, 4, 32);
+  if (!xs) return null;
+  const ys = readGlyphCoordinates(bytes, flags, xs.offset, 4, 32);
+  if (!ys) return null;
   const points = flags.map((flag, pointIndex) => ({ x: xs.values[pointIndex], y: ys.values[pointIndex], on: Boolean(flag & 1) }));
   const contours = [];
   let contourStart = 0;
@@ -6025,17 +6322,84 @@ function parseGlyphOutline(font, glyphIndex) {
   return contours;
 }
 
+function compositeGlyphOutline(font, bytes, charge, active) {
+  const contours = [], points = [];
+  let offset = 10, flags, count = 0;
+  const fixed = (at) => readInt16(bytes, at) / 16384;
+  do {
+    charge();
+    if (++count > 128 || offset + 4 > bytes.length) return null;
+    flags = readUint16(bytes, offset);
+    const index = readUint16(bytes, offset + 2), xy = flags & 2, words = flags & 1;
+    offset += 4;
+    if (offset + (words ? 4 : 2) > bytes.length) return null;
+    const readArgument = () => {
+      if (words) {
+        const value = xy ? readInt16(bytes, offset) : readUint16(bytes, offset);
+        offset += 2;
+        return value;
+      }
+      const value = bytes[offset++];
+      return xy ? value << 24 >> 24 : value;
+    };
+    const first = readArgument(), second = readArgument();
+    let a = 1, b = 0, c = 0, d = 1;
+    const transformBytes = flags & 128 ? 8 : flags & 64 ? 4 : flags & 8 ? 2 : 0;
+    if (offset + transformBytes > bytes.length) return null;
+    if (transformBytes === 8) {
+      a = fixed(offset); b = fixed(offset + 2); c = fixed(offset + 4); d = fixed(offset + 6);
+    } else if (transformBytes) {
+      a = fixed(offset); d = transformBytes === 4 ? fixed(offset + 2) : a;
+    }
+    offset += transformBytes;
+    const outline = parseGlyphOutline(font, index, charge, active);
+    if (!outline) return null;
+    let dx = first, dy = second;
+    if (!xy) {
+      const anchor = points[first];
+      let child = null, position = second;
+      for (const contour of outline) {
+        if (position < contour.length) {
+          child = contour[position];
+          break;
+        }
+        position -= contour.length;
+      }
+      if (!anchor || !child) return null;
+      dx = anchor.x - (a * child.x + c * child.y);
+      dy = anchor.y - (b * child.x + d * child.y);
+    } else if (flags & 2048) {
+      dx = a * first + c * second;
+      dy = b * first + d * second;
+    }
+    if (flags & 4) {
+      dx = Math.round(dx);
+      dy = Math.round(dy);
+    }
+    for (const contour of outline) {
+      if (points.length + contour.length > 8192) return null;
+      charge(contour.length);
+      const transformed = contour.map(({ x, y, on }) => ({ x: a * x + c * y + dx, y: b * x + d * y + dy, on }));
+      contours.push(transformed);
+      points.push(...transformed);
+    }
+  } while (flags & 32);
+  return contours;
+}
+
 function readGlyphCoordinates(bytes, flags, offset, shortFlag, sameFlag) {
   const values = [];
   let value = 0;
   for (const flag of flags) {
     let delta = 0;
     if (flag & shortFlag) {
+      if (offset >= bytes.length) return null;
       delta = bytes[offset++];
       if (!(flag & sameFlag)) {
         delta = -delta;
       }
     } else if (!(flag & sameFlag)) {
+      if (offset + 2 > bytes.length) return null;
       delta = readInt16(bytes, offset);
       offset += 2;
     }
@@ -6049,7 +6413,9 @@ function glyphLocation(font, glyphIndex) {
   if (glyphIndex < 0 || glyphIndex >= font.glyphCount) {
     return null;
   }
-  const locaOffset = font.tables.get("loca").offset;
+  const loca = font.tables.get("loca"), locaOffset = loca.offset;
+  const bytesPerOffset = font.indexToLocFormat === 0 ? 2 : 4;
+  if ((glyphIndex + 2) * bytesPerOffset > loca.length || loca.offset + loca.length > font.bytes.length) return null;
   if (font.indexToLocFormat === 0) {
     return {
       start: readUint16(font.bytes, locaOffset + glyphIndex * 2) * 2,

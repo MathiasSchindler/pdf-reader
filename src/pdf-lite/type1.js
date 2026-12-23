@@ -97,10 +97,12 @@ export function type1GlyphOutline(font, name, charge) {
   if (font.glyphCache.has(key)) return font.glyphCache.get(key);
   const program = font.glyphs.get(key);
   if (!program) return null;
-  const commands = [], values = [];
+  const commands = [], values = [], results = [];
   let x = 0, y = 0, contourX = 0, contourY = 0, remaining = 4096;
+  let flex = null;
   const move = (dx, dy) => {
     x += dx; y += dy;
+    if (flex) return;
     contourX = x; contourY = y;
     commands.push(["M", x, y]);
   };
@@ -142,6 +144,35 @@ export function type1GlyphOutline(font, name, charge) {
         if (escape === 12 && values.length >= 2 && values.at(-1) !== 0) {
           const divisor = values.pop(), value = values.pop();
           values.push(value / divisor);
+          continue;
+        }
+        if (escape === 16 && values.length >= 2) {
+          const subroutine = values.pop(), count = values.pop();
+          if (!Number.isInteger(count) || count < 0 || count > values.length) return false;
+          const args = values.splice(values.length - count, count);
+          if (subroutine === 1 && count === 0 && !flex) {
+            flex = [];
+          } else if (subroutine === 2 && count === 0 && flex && flex.length < 7) {
+            flex.push([x, y]);
+          } else if (subroutine === 0 && count === 3 && flex?.length === 7) {
+            // The first point is the flex reference point; the next six
+            // are the controls and endpoints of the two cubic curves.
+            commands.push(["C", ...flex[1], ...flex[2], ...flex[3]], ["C", ...flex[4], ...flex[5], ...flex[6]]);
+            [x, y] = flex[6];
+            results.push(y, x);
+            flex = null;
+          } else if (subroutine === 3 && count === 1) {
+            results.push(args[0]);
+          } else return false;
+          continue;
+        }
+        if (escape === 17 && results.length) {
+          values.push(results.pop());
+          continue;
+        }
+        if (escape === 33 && values.length === 2) {
+          [x, y] = values;
+          values.length = 0;
           continue;
         }
         if (escape === 7 && values.length === 4) {

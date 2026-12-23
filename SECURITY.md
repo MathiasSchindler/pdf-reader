@@ -28,6 +28,8 @@ Decoded streams use an evicting residency limit (`maxDecodedDocumentBytes`) plus
 
 Type 3 glyph procedures share the content operator, stream, and recursion limits with Forms. DeviceN conversions and shading functions share the per-render `maxColorFunctionSteps` budget. Native JPEG resizing is only used after validating the declared size against the JPEG frame and applying the source pixel budget; the requested output bitmap must fit the normal image dimension limit.
 
+Compound glyph outlines have nesting, point, and work limits; recursive components are not followed. Mesh shading limits both encoded records (`maxMeshRecords`) and the total triangle raster work (`maxMeshPixelWork`) separately from the canvas allocation budget.
+
 The oversized opaque-mask probe is a streaming check, not an allocation-limit override. It counts bytes against the render's decode budget and has its own `maxOpaqueMaskProbeBytes` cap. Only an exact-length, fully opaque mask can be elided; unsupported or unverified masks still prevent the image from being painted as opaque.
 
 ## Recommended Deployment

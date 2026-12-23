@@ -19,12 +19,13 @@ async function pdfPaths(folder) {
 
 function featureStatus(feature) {
   if (feature === "operator:BX" || feature === "operator:EX") return "observed";
-  if (["shading:paint", "shading:radial", "shading:function-based", "image:inline", "transparency:soft-mask", "transparency:blend-mode", "transparency:group"].includes(feature) ||
+  if (["shading:paint", "shading:radial", "shading:function-based", "shading:mesh", "image:inline", "transparency:soft-mask", "transparency:blend-mode", "transparency:group", "transparency:knockout-group"].includes(feature) ||
       ["image:filter:CCITTFaxDecode", "image:filter:CCF", "image:filter:JPXDecode", "image:mask:color-key"].includes(feature) ||
       feature.startsWith("image:color:ICCBased") || feature.startsWith("pattern:")) return "partial";
-  if (feature === "text:clip-mode" || feature.startsWith("operator:") ||
+  if (feature === "text:clip-mode") return "partial";
+  if (feature.startsWith("operator:") ||
       feature.startsWith("shading:unsupported-type:") ||
-      ["transparency:nonisolated-group", "transparency:knockout-group",
+      ["transparency:nonisolated-group",
         "transparency:unsupported-soft-mask", "transparency:unsupported-blend-mode"].includes(feature) ||
       feature.startsWith("image:filter:") &&
         !["FlateDecode", "Fl", "DCTDecode", "DCT", "ASCIIHexDecode", "AHx", "ASCII85Decode", "A85", "RunLengthDecode", "RL"]
