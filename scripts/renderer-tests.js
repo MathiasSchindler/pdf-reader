@@ -88,6 +88,67 @@ try {
   await page.waitForFunction(() => typeof window.renderPdf === "function");
 
   const tests = [
+    ["resamples explicit stencil masks with PDF polarity and matches PDF.js", async () => {
+      for (const [decode, expected] of [
+        ["", [[255, 0, 0, 255], [0, 0, 255, 255]]],
+        ["/Decode [1 0]", [[0, 0, 255, 255], [0, 255, 0, 255]]],
+      ]) {
+        const pdf = graphicsPdf("0 0 1 rg 0 0 100 100 re f q 100 0 0 100 0 0 cm /Im Do Q",
+          "/XObject << /Im 5 0 R >>", [
+            [5, pdfStream("/Type /XObject /Subtype /Image /Width 4 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Mask 6 0 R",
+              "\xff\0\0\xff\0\0\0\xff\0\0\xff\0")],
+            [6, pdfStream(`/Type /XObject /Subtype /Image /Width 2 /Height 1 /ImageMask true ${decode}`, "\x40")],
+          ]);
+        const points = [[12, 50], [87, 50]];
+        const current = await probe(page, pdf, points);
+        assert.deepEqual(current.unsupported, []);
+        assert.equal(current.census["image:mask:explicit"], 1);
+        assert.deepEqual(current.pixels, expected);
+        assert.deepEqual(await probeReference(page, pdf, points), expected);
+      }
+    }],
+    ["compares color-key ranges before RGB Decode and indexed palette lookup", async () => {
+      const pdf = graphicsPdf(
+        "0 0 1 rg 0 0 100 100 re f q 100 0 0 50 0 50 cm /Rgb Do Q q 100 0 0 50 0 0 cm /Indexed Do Q",
+        "/XObject << /Rgb 5 0 R /Indexed 6 0 R >>", [
+          [5, pdfStream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Mask [255 255 0 0 0 0] /Decode [1 0 1 0 1 0]",
+            "\xff\0\0\0\0\xff")],
+          [6, pdfStream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 1 /ColorSpace [/Indexed /DeviceRGB 1 <FF0000FF0000>] /Mask [0 0] /Decode [1 0]", "\x40")],
+        ]);
+      const points = [[15, 25], [85, 25], [15, 75], [85, 75]];
+      const expected = [[0, 0, 255, 255], [255, 255, 0, 255], [0, 0, 255, 255], [255, 0, 0, 255]];
+      const current = await probe(page, pdf, points);
+      assert.deepEqual(current.pixels, expected);
+      assert.deepEqual(current.unsupported, []);
+      assert.equal(current.census["image:mask:color-key"], 2);
+      assert.deepEqual(await probeReference(page, pdf, points), expected);
+    }],
+    ["preserves all five PNG predictor row filters and matches PDF.js", async () => {
+      const width = 4;
+      const rows = [
+        [201, 49, 88, 123], [128, 222, 201, 78], [11, 55, 199, 222],
+        [110, 231, 154, 90], [254, 44, 71, 133], [33, 242, 87, 14],
+      ];
+      const sequence = [4, 0, 1, 2, 3, 4];
+      const encoded = Buffer.from(rows.flatMap((values, y) => [sequence[y], ...values.map((value, x) => {
+        const left = values[x - 1] ?? 0, up = rows[y - 1]?.[x] ?? 0, upperLeft = rows[y - 1]?.[x - 1] ?? 0;
+        const estimate = left + up - upperLeft;
+        const paeth = [left, up, upperLeft].reduce((best, current) =>
+          Math.abs(estimate - current) < Math.abs(estimate - best) ? current : best, left);
+        return (value - [0, left, up, (left + up) >> 1, paeth][sequence[y]]) & 255;
+      })]));
+      const pdf = graphicsPdf("q 100 0 0 100 0 0 cm /Im Do Q", "/XObject << /Im 5 0 R >>", [
+        [5, pdfStream(`/Type /XObject /Subtype /Image /Width ${width} /Height ${rows.length} /BitsPerComponent 8 /ColorSpace /DeviceGray /Filter /FlateDecode /DecodeParms << /Predictor 15 /Columns ${width} >>`,
+          deflateSync(encoded).toString("latin1"))],
+      ]);
+      const points = rows.flatMap((row, y) => row.map((_, x) =>
+        [Math.floor((x + 0.5) * 100 / width), Math.floor((y + 0.5) * 100 / rows.length)]));
+      const expected = rows.flat().map((gray) => [gray, gray, gray, 255]);
+      const result = await probe(page, pdf, points);
+      assert.deepEqual(result.pixels, expected);
+      assert.deepEqual(result.unsupported, []);
+      assert.deepEqual(await probeReference(page, pdf, points), expected);
+    }],
     ["decodes wrapped JPEG filters and applies PDF component Decode values", async () => {
       const jpeg = Buffer.from(await page.evaluate(() => {
         const canvas = new OffscreenCanvas(2, 1), context = canvas.getContext("2d");
@@ -102,6 +163,15 @@ try {
       const result = await probe(page, pdf, [[40, 40]]);
       assert.deepEqual(result.unsupported, []);
       assert.ok(result.pixels[0][0] < 5 && result.pixels[0][1] > 250 && result.pixels[0][2] > 250, JSON.stringify(result));
+      const noTransform = graphicsPdf("q 100 0 0 100 0 0 cm /Im Do Q", "/XObject << /Im 5 0 R >>", [
+        [5, pdfStream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter [/FlateDecode /DCTDecode] /DecodeParms [null << /ColorTransform 0 >>]",
+          deflateSync(jpeg).toString("latin1"))],
+      ]);
+      const points = [[40, 40]];
+      const raw = await probe(page, noTransform, points);
+      assert.deepEqual(raw.unsupported, []);
+      assert.deepEqual(raw.pixels, await probeReference(page, noTransform, points));
+      assert.ok(raw.pixels[0][0] < 100 && raw.pixels[0][2] > 250, JSON.stringify(raw));
     }],
     ["resamples a packed soft mask and removes its matte before compositing", async () => {
       const pdf = graphicsPdf("0 0 1 rg 0 0 100 100 re f q 100 0 0 100 0 0 cm /Im Do Q", "/XObject << /Im 5 0 R >>", [
@@ -1020,6 +1090,21 @@ function probe(page, pdf, points, options = {}) {
       pdf.destroy();
     }
   }, { base64: pdf.toString("base64"), points, options });
+}
+
+function probeReference(page, pdf, points) {
+  return page.evaluate(async ({ base64, points }) => {
+    const { loadPdfJsDocument, renderPdfJsPage } = await import("/src/comparison.js");
+    const reference = await loadPdfJsDocument(`data:application/pdf;base64,${base64}`);
+    const canvas = document.createElement("canvas");
+    try {
+      await renderPdfJsPage(reference, 0, canvas, 1);
+      const context = canvas.getContext("2d");
+      return points.map(([x, y]) => [...context.getImageData(x, y, 1, 1).data]);
+    } finally {
+      await reference.destroy();
+    }
+  }, { base64: pdf.toString("base64"), points });
 }
 
 function pdfStream(dictionary, content) {

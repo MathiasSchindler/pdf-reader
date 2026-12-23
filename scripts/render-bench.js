@@ -13,6 +13,7 @@ if (!Number.isInteger(runs) || runs < 1) {
 }
 const workloads = new Map([
   ["/bench-scan.pdf", scanPdf()],
+  ["/bench-predictor.pdf", predictorPdf()],
   ["/bench-vector.pdf", vectorPdf()],
 ]);
 const server = createServer(async (req, res) => {
@@ -139,15 +140,18 @@ try {
             return { render, frame: performance.now() - start };
           };
           const publicFrame = (await workload(pdf)).frame;
-          const [scanPdf, vectorPdf] = await Promise.all([
-            loadPdfCrumb("/bench-scan.pdf", { limits }), loadPdfCrumb("/bench-vector.pdf", { limits }),
+          const [scanPdf, predictorPdf, vectorPdf] = await Promise.all([
+            loadPdfCrumb("/bench-scan.pdf", { limits }), loadPdfCrumb("/bench-predictor.pdf", { limits }),
+            loadPdfCrumb("/bench-vector.pdf", { limits }),
           ]);
           const scan = await workload(scanPdf);
+          const predictor = await workload(predictorPdf);
           const vector = await workload(vectorPdf);
-          for (const document of [pdf, synthetic, unbatched, scanPdf, vectorPdf]) document.destroy();
+          for (const document of [pdf, synthetic, unbatched, scanPdf, predictorPdf, vectorPdf]) document.destroy();
           return { load, first, firstPageReady: load + first, repeated, next, textCalls, textRender, syntheticCalls,
             unbatchedRender, hash, textHash, unbatchedHash, publicFrame,
-            scan: scan.render, scanFrame: scan.frame, vector: vector.render, vectorFrame: vector.frame };
+            scan: scan.render, scanFrame: scan.frame, predictor: predictor.render, predictorFrame: predictor.frame,
+            vector: vector.render, vectorFrame: vector.frame };
         }, { modulePath, limits }));
       } finally {
         await page.close();
@@ -156,7 +160,7 @@ try {
     const median = (key) => samples.map((item) => item[key]).sort((a, b) => a - b)[Math.floor(runs / 2)].toFixed(1);
     const p95 = (key) => samples.map((item) => item[key]).sort((a, b) => a - b)[Math.ceil(runs * 0.95) - 1].toFixed(1);
     console.log(`${name} (${runs} runs): load ${median("load")} ms, page 1 ${median("first")} ms, load + page 1 ${median("firstPageReady")} ms, repeat ${median("repeated")} ms, page 2 ${median("next")} ms, page 1 text calls ${median("textCalls")}, compatible text ${median("textRender")} ms / ${median("syntheticCalls")} calls, unbatched ${median("unbatchedRender")} ms, hashes ${[...new Set(samples.map((sample) => `${sample.hash}/${sample.textHash}/${sample.unbatchedHash}`))].join(",")}`);
-    console.log(`  render median / frame p95: public warm ${median("repeated")} / ${p95("publicFrame")} ms, scan first ${median("scan")} / ${p95("scanFrame")} ms, vector first ${median("vector")} / ${p95("vectorFrame")} ms`);
+    console.log(`  render median / frame p95: public warm ${median("repeated")} / ${p95("publicFrame")} ms, scan first ${median("scan")} / ${p95("scanFrame")} ms, RGB predictor first ${median("predictor")} / ${p95("predictorFrame")} ms, vector first ${median("vector")} / ${p95("vectorFrame")} ms`);
   }
 } finally {
   await browser?.close();
@@ -196,6 +200,24 @@ function scanPdf() {
   }
   return renderPdf("q 595 0 0 842 0 0 cm /Scan Do Q", "/XObject << /Scan 5 0 R >>", [{
     dictionary: `/Type /XObject /Subtype /Image /ColorSpace /DeviceGray /Width ${width} /Height ${height} /BitsPerComponent 1 /Filter /FlateDecode`,
+    bytes: deflateSync(bytes),
+  }]);
+}
+
+function predictorPdf() {
+  const width = 1280, height = 1800, stride = width * 3 + 1;
+  const bytes = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y++) {
+    const row = y * stride;
+    bytes[row] = 2;
+    for (let x = 0; x < width; x++) {
+      bytes[row + 1 + x * 3] = y === 0 ? x & 255 : 0;
+      bytes[row + 2 + x * 3] = y === 0 ? 0 : 1;
+      bytes[row + 3 + x * 3] = y === 0 ? (x >> 2) & 255 : 0;
+    }
+  }
+  return renderPdf("q 595 0 0 842 0 0 cm /Photo Do Q", "/XObject << /Photo 5 0 R >>", [{
+    dictionary: `/Type /XObject /Subtype /Image /ColorSpace /DeviceRGB /Width ${width} /Height ${height} /BitsPerComponent 8 /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns ${width} /Colors 3 >>`,
     bytes: deflateSync(bytes),
   }]);
 }

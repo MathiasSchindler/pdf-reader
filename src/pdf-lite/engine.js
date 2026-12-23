@@ -364,7 +364,10 @@ class PdfLiteDocument {
                 for (const filter of normalizeFilters(this.resolve(dictionary.Filter))) record(`image:filter:${filter}`);
                 if (dictionary.ColorSpace) record(`image:color:${colorSpaceLabel(this.resolveImageColorSpace(dictionary.ColorSpace, resources))}`);
                 if (dictionary.SMask) record("image:soft-mask");
-                if (dictionary.Mask) record("image:mask");
+                if (dictionary.Mask != null) {
+                  record("image:mask");
+                  record(Array.isArray(this.resolve(dictionary.Mask)) ? "image:mask:color-key" : "image:mask:explicit");
+                }
                 if (dictionary.ImageMask) record("image:stencil");
               } else if (dictionary.Subtype === "Form") {
                 record("form:xobject");
@@ -2606,6 +2609,9 @@ class ContentRenderer {
 
 async function paintImageXObject(renderer, object, inline = false) {
   const filters = normalizeFilters(renderer.pdf.resolve(object.value.Filter));
+  if (nativeImageFormat(filters) && imageMaskSpec(renderer.pdf, object.value)?.type === "key") {
+    renderer.unsupported("Do/NativeImageColorKey");
+  }
   try {
     if (!validateImageBudget(renderer, object.value)) {
       renderer.unsupported("Do/ImageLimit");
@@ -2697,16 +2703,14 @@ async function imageBitmapForXObject(renderer, object, filters) {
     const decode = components && Array.isArray(requestedDecode) && requestedDecode.length === components * 2 &&
       requestedDecode.every(Number.isFinite) ? requestedDecode : null;
     if (requestedDecode !== undefined && !decode) renderer.unsupported("Do/NativeImageDecode");
+    const mask = imageMaskSpec(pdf, object.value);
     const bitmap = await decodeNativeImage(renderer, object, filters, native, Boolean(model));
     if (!bitmap) return null;
-    if (!object.value.SMask && !decode && !model) return { bitmap, smoothing };
+    if ((!mask || mask.type === "key") && !decode && !model) return { bitmap, smoothing };
     try {
       const width = bitmap.width, height = bitmap.height;
-      const alpha = await imageAlphaForXObject(renderer, object.value, width, height);
-      if (object.value.SMask && !alpha) {
-        renderer.unsupported("Do/ImageSoftMask");
-        return null;
-      }
+      const alpha = await imageAlphaForXObject(renderer, mask, width, height);
+      if (mask && mask.type !== "key" && !alpha) return null;
       const matte = imageMatte(renderer, object.value, components);
       const canvas = createCanvas(width, height);
       const context = canvas.getContext("2d", { willReadFrequently: true });
@@ -2756,18 +2760,39 @@ function nativeImageFormat(filters) {
 async function decodeNativeImage(renderer, object, filters, format, rawColor = false) {
   const pdf = renderer.pdf;
   const bytes = await pdf.decodeFilters(object.stream.bytes, filters.slice(0, -1), pdf.limits.maxDecodedStreamBytes, renderer.work.decoding);
-  const dimensions = format === "jpeg" ? jpegDimensions(bytes) : jp2Dimensions(bytes);
+  const parameters = pdf.resolve(object.value.DecodeParms);
+  const colorTransform = pdf.resolve(pdf.resolve(Array.isArray(parameters) ? parameters.at(-1) : parameters)?.ColorTransform);
+  const jpeg = format === "jpeg" ? jpegFrame(bytes, colorTransform !== undefined) : null;
+  const dimensions = jpeg?.dimensions ?? (format === "jp2" ? jp2Dimensions(bytes) : null);
   const width = pdf.resolve(object.value.Width), height = pdf.resolve(object.value.Height);
   if (!dimensions || dimensions[0] !== width || dimensions[1] !== height) {
     renderer.unsupported(format === "jpeg" ? "Do/JpegDimensions" : "Do/JpxDimensions");
     return null;
   }
-  const parameters = pdf.resolve(object.value.DecodeParms);
-  if (format === "jpeg" && pdf.resolve(Array.isArray(parameters) ? parameters.at(-1) : parameters)?.ColorTransform !== undefined) {
-    renderer.unsupported("Do/JpegColorTransform");
+  let parts = [bytes];
+  if (jpeg && colorTransform !== undefined && jpeg.components !== 1) {
+    if (jpeg.components === 3 && [0, 1].includes(colorTransform)) {
+      // An Adobe APP14 marker takes precedence over DecodeParms. Remove any
+      // conflicting JFIF hint when passing RGB-coded components to native decoders.
+      const transform = jpeg.adobe ?? colorTransform;
+      if (transform === 0 || !jpeg.adobe && !jpeg.jfif.length) {
+        parts = [bytes.subarray(0, 2)];
+        if (jpeg.adobe === undefined) parts.push(Uint8Array.of(255, 238, 0, 14, 65, 100, 111, 98, 101, 0, 100, 0, 0, 0, 0, transform));
+        let start = 2;
+        if (transform === 0) {
+          for (const [first, end] of jpeg.jfif) {
+            parts.push(bytes.subarray(start, first));
+            start = end;
+          }
+        }
+        parts.push(bytes.subarray(start));
+      }
+    } else {
+      renderer.unsupported("Do/JpegColorTransform");
+    }
   }
   try {
-    const bitmap = await createImageBitmap(new Blob([bytes], { type: `image/${format}` }), {
+    const bitmap = await createImageBitmap(new Blob(parts, { type: `image/${format}` }), {
       colorSpaceConversion: rawColor ? "none" : "default", imageOrientation: "none",
     });
     if (bitmap.width === width && bitmap.height === height) return bitmap;
@@ -2780,9 +2805,11 @@ async function decodeNativeImage(renderer, object, filters, format, rawColor = f
   }
 }
 
-function jpegDimensions(bytes) {
+function jpegFrame(bytes, colorHints) {
   if (bytes[0] !== 255 || bytes[1] !== 216) throw new Error("Missing JPEG start marker");
+  const info = { dimensions: null, components: 0, adobe: undefined, jfif: [] };
   for (let offset = 2; offset + 4 < bytes.length;) {
+    const start = offset;
     if (bytes[offset++] !== 255) break;
     while (bytes[offset] === 255) offset++;
     const marker = bytes[offset++];
@@ -2792,12 +2819,20 @@ function jpegDimensions(bytes) {
       if (length < 8) break;
       const height = (bytes[offset + 3] << 8) | bytes[offset + 4];
       const width = (bytes[offset + 5] << 8) | bytes[offset + 6];
-      return [width, height];
+      info.dimensions = [width, height];
+      info.components = bytes[offset + 7];
+      if (!colorHints) return info;
+    } else if (colorHints && marker === 224 && length >= 7 && readTag(bytes, offset + 2) === "JFIF" && !bytes[offset + 6]) {
+      if (info.jfif.length >= 16) throw new Error("Too many JPEG JFIF headers");
+      info.jfif.push([start, offset + length]);
+    } else if (colorHints && marker === 238 && length >= 14 && readTag(bytes, offset + 2) === "Adob" && bytes[offset + 6] === 101) {
+      info.adobe = bytes[offset + 13];
     }
-    if (marker === 218) break;
+    if (marker === 218 || marker === 217) break;
     offset += length;
   }
-  throw new Error("Missing JPEG frame dimensions");
+  if (!info.dimensions) throw new Error("Missing JPEG frame dimensions");
+  return info;
 }
 
 function jp2Dimensions(bytes) {
@@ -2928,13 +2963,16 @@ async function imageDataForXObject(renderer, object) {
     }
   }
   const palette = await indexedColorPalette(renderer.pdf, colorSpace);
+  const mask = imageMaskSpec(renderer.pdf, dictionary);
   if (palette) {
-    const pixels = unpackIndexedSamples(await renderer.pdf.decodeImageStream(object, width, height, renderer.work.decoding), bits, width, height, dictionary.Decode);
-    const alpha = await imageAlphaForXObject(renderer, dictionary, width, height);
-    if (dictionary.SMask && !alpha) {
-      renderer.unsupported("Do/ImageSoftMask");
-      return null;
-    }
+    if (![1, 2, 4, 8].includes(bits)) return null;
+    const bytes = await renderer.pdf.decodeImageStream(object, width, height, renderer.work.decoding);
+    if (bytes.length < Math.ceil(width * bits / 8) * height) return null;
+    const samples = unpackIndexedSamples(bytes, bits, width, height);
+    const pixels = applyIndexedDecode(samples, renderer.pdf.resolve(dictionary.Decode), bits);
+    const alpha = await imageAlphaForXObject(renderer, mask, width, height);
+    if (mask && mask.type !== "key" && !alpha) return null;
+    const key = imageColorKey(renderer, mask, 1, bits);
     imageMatte(renderer, dictionary, 0);
     const imageData = new ImageData(width, height);
     for (let pixelIndex = 0; pixelIndex < width * height; pixelIndex += 1) {
@@ -2943,7 +2981,8 @@ async function imageDataForXObject(renderer, object) {
       imageData.data[targetIndex] = color[0];
       imageData.data[targetIndex + 1] = color[1];
       imageData.data[targetIndex + 2] = color[2];
-      imageData.data[targetIndex + 3] = alpha?.[pixelIndex] ?? 255;
+      imageData.data[targetIndex + 3] = key && samples[pixelIndex] >= key[0] && samples[pixelIndex] <= key[1] ?
+        0 : alpha?.[pixelIndex] ?? 255;
     }
     return imageData;
   }
@@ -2954,13 +2993,10 @@ async function imageDataForXObject(renderer, object) {
   if (bits < 8 && colorSpace === "DeviceGray" && !colorModel) {
     const stride = Math.ceil(width * bits / 8);
     if (pixels.length < stride * height) return null;
-    const alpha = dictionary.SMask ? await imageAlphaForXObject(renderer, dictionary, width, height) : null;
-    if (dictionary.SMask && !alpha) {
-      renderer.unsupported("Do/ImageSoftMask");
-      return null;
-    }
+    const alpha = await imageAlphaForXObject(renderer, mask, width, height);
+    if (mask && mask.type !== "key" && !alpha) return null;
     return packedGrayImage(pixels, width, height, bits, stride, renderer.pdf.resolve(dictionary.Decode), alpha,
-      imageMatte(renderer, dictionary, 1));
+      imageMatte(renderer, dictionary, 1), imageColorKey(renderer, mask, 1, bits));
   }
   if (bits !== 8) {
     if (pixels.length < Math.ceil(width * bits / 8) * height) return null;
@@ -2975,18 +3011,19 @@ async function imageDataForXObject(renderer, object) {
   if (pixels.length < expectedLength) {
     return null;
   }
-  const alpha = await imageAlphaForXObject(renderer, dictionary, width, height);
-  if (dictionary.SMask && !alpha) {
-    renderer.unsupported("Do/ImageSoftMask");
-    return null;
-  }
-  const imageData = new ImageData(width, height);
+  const alpha = await imageAlphaForXObject(renderer, mask, width, height);
+  if (mask && mask.type !== "key" && !alpha) return null;
+  const key = imageColorKey(renderer, mask, components, bits)?.map((value) => Math.round(value * 255 / (2 ** bits - 1)));
   const decode = renderer.pdf.resolve(dictionary.Decode);
   const matte = imageMatte(renderer, dictionary, colorModel ? 0 : components);
+  if (!colorModel && !decode && !matte && !key && (components === 1 || components === 3)) {
+    return deviceImageData(pixels, width, height, components, alpha);
+  }
+  const imageData = new ImageData(width, height);
   for (let pixelIndex = 0; pixelIndex < width * height; pixelIndex += 1) {
     const sourceIndex = pixelIndex * components;
     const targetIndex = pixelIndex * 4;
-    const opacity = alpha?.[pixelIndex] ?? 255;
+    const opacity = key && matchesColorKey(pixels, sourceIndex, key) ? 0 : alpha?.[pixelIndex] ?? 255;
     const sample = (index) => {
       const value = decodeImageComponent(pixels[sourceIndex + index], decode?.[index * 2], decode?.[index * 2 + 1]);
       return matte ? Math.round(255 * unmatte(value / 255, matte[index], opacity)) : value;
@@ -3022,7 +3059,25 @@ async function imageDataForXObject(renderer, object) {
   return imageData;
 }
 
-function packedGrayImage(bytes, width, height, bits, stride, decode, alpha, matte) {
+function deviceImageData(bytes, width, height, components, alpha) {
+  const image = new ImageData(width, height), data = image.data;
+  if (components === 1) {
+    for (let pixel = 0, target = 0; target < data.length; pixel++, target += 4) {
+      data[target] = data[target + 1] = data[target + 2] = bytes[pixel];
+      data[target + 3] = alpha ? alpha[pixel] : 255;
+    }
+  } else {
+    for (let pixel = 0, source = 0, target = 0; target < data.length; pixel++, source += 3, target += 4) {
+      data[target] = bytes[source];
+      data[target + 1] = bytes[source + 1];
+      data[target + 2] = bytes[source + 2];
+      data[target + 3] = alpha ? alpha[pixel] : 255;
+    }
+  }
+  return image;
+}
+
+function packedGrayImage(bytes, width, height, bits, stride, decode, alpha, matte, key) {
   const image = new ImageData(width, height);
   const data = image.data;
   const max = (1 << bits) - 1;
@@ -3034,7 +3089,7 @@ function packedGrayImage(bytes, width, height, bits, stride, decode, alpha, matt
     for (let x = 0, bit = 0; x < width; x++, bit += bits, pixel++) {
       const sample = (bytes[row + (bit >> 3)] >> (8 - bits - (bit & 7))) & max;
       const offset = pixel * 4;
-      const opacity = alpha ? alpha[pixel] : 255;
+      const opacity = key && sample >= key[0] && sample <= key[1] ? 0 : alpha ? alpha[pixel] : 255;
       data[offset] = data[offset + 1] = data[offset + 2] =
         matte ? Math.round(255 * unmatte(gray[sample] / 255, matte[0], opacity)) : gray[sample];
       data[offset + 3] = opacity;
@@ -3043,17 +3098,50 @@ function packedGrayImage(bytes, width, height, bits, stride, decode, alpha, matt
   return image;
 }
 
-async function imageAlphaForXObject(renderer, dictionary, width, height) {
-  const maskObject = renderer.pdf.objectFor(dictionary.SMask);
-  if (!maskObject?.stream) {
+function imageMaskSpec(pdf, dictionary) {
+  const soft = dictionary.SMask;
+  const resolvedSoft = pdf.resolve(soft);
+  if (soft != null && resolvedSoft !== null && resolvedSoft !== "None") return { type: "soft", ref: soft };
+  if (dictionary.Mask == null) return null;
+  const mask = pdf.resolve(dictionary.Mask);
+  if (mask === null) return null;
+  return Array.isArray(mask) ? { type: "key", values: mask } : { type: "explicit", ref: dictionary.Mask };
+}
+
+function imageColorKey(renderer, mask, components, bits) {
+  if (mask?.type !== "key") return null;
+  const limit = 2 ** bits - 1;
+  if (mask.values.length !== 2 * components || !mask.values.every((value, index) =>
+    Number.isInteger(value) && value >= 0 && value <= limit && (index % 2 === 0 || value >= mask.values[index - 1]))) {
+    renderer.unsupported("Do/ImageColorKey");
     return null;
   }
+  return mask.values;
+}
+
+function matchesColorKey(bytes, offset, key) {
+  for (let index = 0; index < key.length; index += 2) {
+    const sample = bytes[offset++];
+    if (sample < key[index] || sample > key[index + 1]) return false;
+  }
+  return true;
+}
+
+async function imageAlphaForXObject(renderer, spec, width, height) {
+  if (!spec || spec.type === "key") return null;
+  const object = renderer.pdf.objectFor(spec.ref);
+  const alpha = object?.stream ? await decodeImageAlpha(renderer, object, width, height, spec.type === "explicit") : null;
+  if (!alpha) renderer.unsupported(spec.type === "soft" ? "Do/ImageSoftMask" : "Do/ImageMask");
+  return alpha;
+}
+
+async function decodeImageAlpha(renderer, maskObject, width, height, explicit) {
   const mask = maskObject.value;
   const maskWidth = Number(renderer.pdf.resolve(mask.Width));
   const maskHeight = Number(renderer.pdf.resolve(mask.Height));
-  const bits = Number(renderer.pdf.resolve(mask.BitsPerComponent));
-  if (![1, 2, 4, 8, 16].includes(bits) ||
-      renderer.pdf.resolve(mask.ColorSpace) !== "DeviceGray" || !validateImageBudget(renderer, mask)) {
+  const bits = renderer.pdf.resolve(mask.BitsPerComponent) ?? (explicit ? 1 : undefined);
+  if (!validateImageBudget(renderer, mask) || (explicit ? bits !== 1 || renderer.pdf.resolve(mask.ImageMask) !== true :
+    ![1, 2, 4, 8, 16].includes(bits) || renderer.pdf.resolve(mask.ColorSpace) !== "DeviceGray")) {
     return null;
   }
   const filters = normalizeFilters(renderer.pdf.resolve(mask.Filter));
@@ -3091,7 +3179,8 @@ async function imageAlphaForXObject(renderer, dictionary, width, height) {
     for (let x = 0, bit = 0; x < maskWidth; x++, bit += bits, i++) {
       const byte = row + (bit >> 3);
       const value = bits === 16 ? readUint16(pixels, byte) : (pixels[byte] >> (8 - bits - (bit & 7))) & max;
-      samples[i] = colorComponent(low + value / max * (high - low));
+      const decoded = colorComponent(low + value / max * (high - low));
+      samples[i] = explicit ? 255 - decoded : decoded;
     }
   }
   if (maskWidth === width && maskHeight === height) return samples;
@@ -3996,8 +4085,9 @@ function applyImageDecodeParms(bytes, dictionary, width, height, pdf) {
   const colors = params.Colors ?? 1;
   const bits = params.BitsPerComponent ?? 8;
   const columns = params.Columns ?? 1;
+  const imageBits = pdf.resolve(dictionary.BitsPerComponent) ?? (pdf.resolve(dictionary.ImageMask) ? 1 : 8);
   if (![1, 2, 4, 8, 16].includes(bits) || !Number.isInteger(colors) || colors < 1 || colors > 4 ||
-      columns !== width || bits !== (pdf.resolve(dictionary.BitsPerComponent) ?? 8)) {
+      columns !== width || bits !== imageBits) {
     throw new Error("Invalid PDF image predictor geometry");
   }
   const rowLength = Math.ceil(colors * columns * bits / 8);
@@ -4025,37 +4115,39 @@ function applyTiffPredictor(bytes, colors, columns, rows) {
 
 function applyPngPredictor(bytes, stride, rowLength, rows) {
   const output = new Uint8Array(rowLength * rows);
-  let inputOffset = 0;
-  let outputOffset = 0;
-  for (let row = 0; row < rows && inputOffset < bytes.length; row += 1) {
-    const filter = bytes[inputOffset++];
-    if (filter > 4) throw new Error("Invalid PNG predictor row type");
-    for (let index = 0; index < rowLength && inputOffset < bytes.length; index += 1) {
-      const raw = bytes[inputOffset++];
-      const left = index >= stride ? output[outputOffset + index - stride] : 0;
-      const up = row > 0 ? output[outputOffset + index - rowLength] : 0;
-      const upperLeft = row > 0 && index >= stride ? output[outputOffset + index - rowLength - stride] : 0;
-      output[outputOffset + index] = (raw + pngPredictorValue(filter, left, up, upperLeft)) & 0xff;
+  for (let row = 0, input = 0, start = 0; row < rows; row++, input += rowLength + 1, start += rowLength) {
+    const raw = input + 1, end = start + rowLength;
+    const filter = bytes[input];
+    if (filter === 0 || filter === 2 && row === 0) {
+      output.set(bytes.subarray(raw, raw + rowLength), start);
+    } else if (filter === 1 || filter === 4 && row === 0) {
+      output.set(bytes.subarray(raw, raw + stride), start);
+      for (let index = start + stride; index < end; index++) {
+        output[index] = bytes[raw + index - start] + output[index - stride];
+      }
+    } else if (filter === 2) {
+      for (let index = start; index < end; index++) {
+        output[index] = bytes[raw + index - start] + output[index - rowLength];
+      }
+    } else if (filter === 3) {
+      for (let index = start; index < end; index++) {
+        const left = index - start >= stride ? output[index - stride] : 0;
+        const up = row ? output[index - rowLength] : 0;
+        output[index] = bytes[raw + index - start] + ((left + up) >> 1);
+      }
+    } else if (filter === 4) {
+      for (let index = start; index < start + stride; index++) {
+        output[index] = bytes[raw + index - start] + output[index - rowLength];
+      }
+      for (let index = start + stride; index < end; index++) {
+        const previous = index - rowLength;
+        output[index] = bytes[raw + index - start] + paethPredictor(output[index - stride], output[previous], output[previous - stride]);
+      }
+    } else {
+      throw new Error("Invalid PNG predictor row type");
     }
-    outputOffset += rowLength;
   }
   return output;
-}
-
-function pngPredictorValue(filter, left, up, upperLeft) {
-  if (filter === 1) {
-    return left;
-  }
-  if (filter === 2) {
-    return up;
-  }
-  if (filter === 3) {
-    return Math.floor((left + up) / 2);
-  }
-  if (filter === 4) {
-    return paethPredictor(left, up, upperLeft);
-  }
-  return 0;
 }
 
 function paethPredictor(left, up, upperLeft) {

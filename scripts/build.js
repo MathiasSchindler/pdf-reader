@@ -47,6 +47,7 @@ for (const profile of profiles) {
       format: format.format,
       write: false,
       legalComments: "none",
+      minifySyntax: true,
       define: {
         PDF_LITE_DIAGNOSTICS: String(profile.diagnostics),
         PDF_LITE_EXPERIMENTAL_OUTLINES: String(profile.experimentalOutlines),
@@ -56,6 +57,7 @@ for (const profile of profiles) {
     const source = bundled.outputFiles[0].text;
     const minified = await minify(source, {
       module: format.format === "esm",
+      ecma: 2022,
       compress: {
         passes: 3,
         pure_getters: true,
