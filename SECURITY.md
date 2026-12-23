@@ -26,6 +26,8 @@ Pass an `AbortSignal` to cancel loading, or pass `signal` to `renderPage` to can
 
 Decoded streams use an evicting residency limit (`maxDecodedDocumentBytes`) plus a separate expansion budget (`maxDecodedWorkBytes`) for loading and each render. Color calculator and Type 1 glyph programs are interpreted with operation and nesting limits; they are not executed as PostScript or JavaScript.
 
+The oversized opaque-mask probe is a streaming check, not an allocation-limit override. It counts bytes against the render's decode budget and has its own `maxOpaqueMaskProbeBytes` cap. Only an exact-length, fully opaque mask can be elided; unsupported or unverified masks still prevent the image from being painted as opaque.
+
 ## Recommended Deployment
 
 For untrusted third-party PDFs, load the viewer ESM in a dedicated module Worker and render to an `OffscreenCanvas`. The host can terminate the Worker at an application deadline, and parsing does not block the UI thread. A Worker is not a security sandbox: consider a separate origin for untrusted documents, apply a restrictive Content Security Policy, and keep the browser updated. The in-process limits still apply.

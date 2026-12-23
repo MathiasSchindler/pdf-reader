@@ -61,6 +61,7 @@ export const DEFAULT_SECURITY_LIMITS = Object.freeze({
   maxDecodedStreamBytes: 128 * 1024 * 1024,
   maxDecodedDocumentBytes: 256 * 1024 * 1024,
   maxDecodedWorkBytes: 256 * 1024 * 1024,
+  maxOpaqueMaskProbeBytes: 160 * 1024 * 1024,
   maxImageDimension: 8192,
   maxImagePixels: 40_000_000,
   maxFontBytes: 32 * 1024 * 1024,
@@ -134,6 +135,7 @@ class PdfLiteDocument {
     this.decodedBytes = 0;
     this.decodedStreamCache = new Map();
     this.pendingDecodes = new Map();
+    this.opaqueMasks = new WeakSet();
     this.decodeBudget = { bytes: 0, signal: this.signal };
     this.contentTokenCache = new Map();
     this.cachedContentBytes = 0;
@@ -2255,12 +2257,15 @@ class ContentRenderer {
 
   async applySoftMask(layer, mask) {
     const form = this.pdf.objectFor(mask.dictionary.G);
-    if (!form?.stream || form.value.Subtype !== "Form" ||
-        this.pdf.resolve(form.value.Group)?.S !== "Transparency") {
+    const group = this.pdf.resolve(form?.value.Group);
+    if (!form?.stream || form.value.Subtype !== "Form" || group?.S !== "Transparency") {
       this.unsupported("gs/SoftMaskGroup");
       return;
     }
-    if (mask.dictionary.TR && mask.dictionary.TR !== "Identity") this.unsupported("gs/SoftMaskTransfer");
+    const alphaOnly = mask.dictionary.S === "Alpha";
+    const transfer = await this.softMaskTransfer(mask.dictionary.TR);
+    const backdrop = alphaOnly ? null : softMaskBackdrop(this.pdf, mask.dictionary.BC, group.CS);
+    if (!alphaOnly && !backdrop) this.unsupported("gs/SoftMaskBackdrop");
     const image = this.transparencyLayer(layer);
     try {
       const renderer = new ContentRenderer(this.pdf, this.page, image.context, {
@@ -2279,7 +2284,7 @@ class ContentRenderer {
       for (const [operator, count] of renderer.unsupportedOperators || []) {
         this.unsupportedOperators.set(operator, (this.unsupportedOperators.get(operator) || 0) + count);
       }
-      if (mask.dictionary.S === "Alpha") {
+      if (alphaOnly && !transfer) {
         layer.context.save();
         try {
           layer.context.resetTransform();
@@ -2293,21 +2298,42 @@ class ContentRenderer {
       }
       const content = layer.context.getImageData(0, 0, layer.canvas.width, layer.canvas.height);
       const maskPixels = image.context.getImageData(0, 0, image.canvas.width, image.canvas.height).data;
-      const background = mask.dictionary.BC || [0];
-      const backdrop = background.length === 1 ? [background[0], background[0], background[0]] : background;
+      const [red, green, blue] = backdrop || [0, 0, 0];
+      const backdropLuma = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
       for (let offset = 0; offset < content.data.length; offset += 4) {
-        if (offset % 16384 === 0) this.pdf.checkpoint();
-        const alpha = maskPixels[offset + 3] / 255;
-        const luminosity =
-          (0.2126 * (maskPixels[offset] * alpha + 255 * backdrop[0] * (1 - alpha)) +
-           0.7152 * (maskPixels[offset + 1] * alpha + 255 * backdrop[1] * (1 - alpha)) +
-           0.0722 * (maskPixels[offset + 2] * alpha + 255 * backdrop[2] * (1 - alpha))) / 255;
-        content.data[offset + 3] = Math.round(content.data[offset + 3] * luminosity);
+        if (offset % 16384 === 0) assertNotAborted(this.signal);
+        const opacity = maskPixels[offset + 3];
+        const alpha = opacity / 255;
+        const sample = alphaOnly ? opacity : alpha *
+          (0.2126 * maskPixels[offset] + 0.7152 * maskPixels[offset + 1] + 0.0722 * maskPixels[offset + 2]) +
+          (1 - alpha) * backdropLuma;
+        const factor = transfer ? transfer[Math.min(255, Math.max(0, Math.round(sample)))] : sample / 255;
+        content.data[offset + 3] = Math.round(content.data[offset + 3] * factor);
       }
       layer.context.putImageData(content, 0, 0);
     } finally {
       image.release();
     }
+  }
+
+  async softMaskTransfer(reference) {
+    const transfer = this.pdf.resolve(reference);
+    if (reference == null || transfer === "Identity") return null;
+    const evaluate = await this.colorFunction(reference);
+    if (!evaluate) {
+      this.unsupported("gs/SoftMaskTransfer");
+      return null;
+    }
+    const table = new Float32Array(256);
+    for (let index = 0; index < table.length; index++) {
+      const output = evaluate(index / 255);
+      if (output.length !== 1 || !Number.isFinite(output[0])) {
+        this.unsupported("gs/SoftMaskTransfer");
+        return null;
+      }
+      table[index] = clamp01(output[0]);
+    }
+    return table;
   }
 
   unsupported(operator) {
@@ -2707,10 +2733,15 @@ async function imageBitmapForXObject(renderer, object, filters) {
     const bitmap = await decodeNativeImage(renderer, object, filters, native, Boolean(model));
     if (!bitmap) return null;
     if ((!mask || mask.type === "key") && !decode && !model) return { bitmap, smoothing };
+    let keepBitmap = false;
     try {
       const width = bitmap.width, height = bitmap.height;
       const alpha = await imageAlphaForXObject(renderer, mask, width, height);
-      if (mask && mask.type !== "key" && !alpha) return null;
+      if (alpha === null) return null;
+      if (!alpha && !decode && !model) {
+        keepBitmap = true;
+        return { bitmap, smoothing };
+      }
       const matte = imageMatte(renderer, object.value, components);
       const canvas = createCanvas(width, height);
       const context = canvas.getContext("2d", { willReadFrequently: true });
@@ -2735,7 +2766,7 @@ async function imageBitmapForXObject(renderer, object, filters) {
       canvas.width = canvas.height = 0;
       return { bitmap: await createImageBitmap(pixels), smoothing };
     } finally {
-      bitmap.close();
+      if (!keepBitmap) bitmap.close();
     }
   }
   if (filters.every(isDataImageFilter)) {
@@ -2971,7 +3002,7 @@ async function imageDataForXObject(renderer, object) {
     const samples = unpackIndexedSamples(bytes, bits, width, height);
     const pixels = applyIndexedDecode(samples, renderer.pdf.resolve(dictionary.Decode), bits);
     const alpha = await imageAlphaForXObject(renderer, mask, width, height);
-    if (mask && mask.type !== "key" && !alpha) return null;
+    if (alpha === null) return null;
     const key = imageColorKey(renderer, mask, 1, bits);
     imageMatte(renderer, dictionary, 0);
     const imageData = new ImageData(width, height);
@@ -2994,7 +3025,7 @@ async function imageDataForXObject(renderer, object) {
     const stride = Math.ceil(width * bits / 8);
     if (pixels.length < stride * height) return null;
     const alpha = await imageAlphaForXObject(renderer, mask, width, height);
-    if (mask && mask.type !== "key" && !alpha) return null;
+    if (alpha === null) return null;
     return packedGrayImage(pixels, width, height, bits, stride, renderer.pdf.resolve(dictionary.Decode), alpha,
       imageMatte(renderer, dictionary, 1), imageColorKey(renderer, mask, 1, bits));
   }
@@ -3012,7 +3043,7 @@ async function imageDataForXObject(renderer, object) {
     return null;
   }
   const alpha = await imageAlphaForXObject(renderer, mask, width, height);
-  if (mask && mask.type !== "key" && !alpha) return null;
+  if (alpha === null) return null;
   const key = imageColorKey(renderer, mask, components, bits)?.map((value) => Math.round(value * 255 / (2 ** bits - 1)));
   const decode = renderer.pdf.resolve(dictionary.Decode);
   const matte = imageMatte(renderer, dictionary, colorModel ? 0 : components);
@@ -3119,6 +3150,19 @@ function imageColorKey(renderer, mask, components, bits) {
   return mask.values;
 }
 
+function softMaskBackdrop(pdf, reference, colorSpace) {
+  if (reference == null) return [0, 0, 0];
+  const array = pdf.resolve(reference);
+  if (!Array.isArray(array) || ![1, 3, 4].includes(array.length)) return null;
+  const values = array.map((value) => pdf.resolve(value));
+  if (!values.every(Number.isFinite)) return null;
+  const components = values.map(colorComponent);
+  const space = pdf.resolve(colorSpace);
+  if (space === "DeviceCMYK" && components.length === 4) return cmykToRgb(...components);
+  if (components.length === 1 && (space === "DeviceGray" || space === undefined)) return Array(3).fill(components[0]);
+  return components.length === 3 && (space === "DeviceRGB" || space === undefined) ? components : null;
+}
+
 function matchesColorKey(bytes, offset, key) {
   for (let index = 0; index < key.length; index += 2) {
     const sample = bytes[offset++];
@@ -3128,23 +3172,75 @@ function matchesColorKey(bytes, offset, key) {
 }
 
 async function imageAlphaForXObject(renderer, spec, width, height) {
-  if (!spec || spec.type === "key") return null;
+  if (!spec || spec.type === "key") return undefined;
   const object = renderer.pdf.objectFor(spec.ref);
   const alpha = object?.stream ? await decodeImageAlpha(renderer, object, width, height, spec.type === "explicit") : null;
-  if (!alpha) renderer.unsupported(spec.type === "soft" ? "Do/ImageSoftMask" : "Do/ImageMask");
+  if (alpha === null) renderer.unsupported(spec.type === "soft" ? "Do/ImageSoftMask" : "Do/ImageMask");
   return alpha;
 }
 
+async function verifyOpaqueMask(renderer, object, width, height, filters, decode) {
+  const { pdf, signal } = renderer;
+  const work = renderer.work.decoding;
+  const length = width * height;
+  const limit = Math.min(pdf.limits.maxOpaqueMaskProbeBytes, pdf.limits.maxDecodedWorkBytes - work.bytes);
+  if (!Number.isSafeInteger(width) || !Number.isSafeInteger(height) || width <= 0 || height <= 0 ||
+      !Number.isSafeInteger(length) || length > limit || filters.length !== 1 || !["FlateDecode", "Fl"].includes(filters[0])) {
+    return false;
+  }
+  const allParams = pdf.resolve(object.value.DecodeParms ?? object.value.DP);
+  const params = pdf.resolve(Array.isArray(allParams) ? allParams[0] : allParams);
+  if (params && params.Predictor !== undefined && params.Predictor !== 1) return false;
+  const low = decode?.[0] ?? 0, high = decode?.[1] ?? 1;
+  const span = high - low;
+  if (!Number.isFinite(span) || low < 1 && high < 1) return false;
+  const reader = flateStream(object.stream.bytes, signal).getReader();
+  let total = 0, ended = false;
+  try {
+    while (true) {
+      assertNotAborted(signal);
+      const { done, value } = await reader.read();
+      if (done) {
+        ended = true;
+        return total === length;
+      }
+      total += value.byteLength;
+      pdf.chargeDecodeWork(work, value.byteLength);
+      if (total > length) return false;
+      if (low === 0 && high === 1) {
+        if (value.some((sample) => sample !== 255)) return false;
+      } else if (low === 1 && high === 0) {
+        if (value.some((sample) => sample !== 0)) return false;
+      } else if (Math.min(low, high) < 1 && value.some((sample) => low + sample / 255 * span < 1)) {
+        return false;
+      }
+    }
+  } finally {
+    if (!ended) await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
 async function decodeImageAlpha(renderer, maskObject, width, height, explicit) {
-  const mask = maskObject.value;
-  const maskWidth = Number(renderer.pdf.resolve(mask.Width));
-  const maskHeight = Number(renderer.pdf.resolve(mask.Height));
-  const bits = renderer.pdf.resolve(mask.BitsPerComponent) ?? (explicit ? 1 : undefined);
-  if (!validateImageBudget(renderer, mask) || (explicit ? bits !== 1 || renderer.pdf.resolve(mask.ImageMask) !== true :
-    ![1, 2, 4, 8, 16].includes(bits) || renderer.pdf.resolve(mask.ColorSpace) !== "DeviceGray")) {
+  const mask = maskObject.value, pdf = renderer.pdf;
+  const maskWidth = pdf.resolve(mask.Width), maskHeight = pdf.resolve(mask.Height);
+  const bits = pdf.resolve(mask.BitsPerComponent) ?? (explicit ? 1 : undefined);
+  if (explicit ? bits !== 1 || pdf.resolve(mask.ImageMask) !== true :
+    ![1, 2, 4, 8, 16].includes(bits) || pdf.resolve(mask.ColorSpace) !== "DeviceGray") {
     return null;
   }
-  const filters = normalizeFilters(renderer.pdf.resolve(mask.Filter));
+  const decode = pdf.resolve(mask.Decode);
+  if (decode !== undefined && (!Array.isArray(decode) || decode.length !== 2 || !decode.every(Number.isFinite))) return null;
+  const filters = normalizeFilters(pdf.resolve(mask.Filter));
+  const estimatedBytes = Math.ceil(maskWidth * bits / 8) * maskHeight;
+  if (!validateImageBudget(renderer, mask) || estimatedBytes > pdf.limits.maxDecodedStreamBytes) {
+    if (!explicit && bits === 8 && (pdf.opaqueMasks.has(maskObject) ||
+        await verifyOpaqueMask(renderer, maskObject, maskWidth, maskHeight, filters, decode))) {
+      pdf.opaqueMasks.add(maskObject);
+      return undefined;
+    }
+    return null;
+  }
   let pixels;
   const format = nativeImageFormat(filters);
   if (format) {
@@ -3167,8 +3263,6 @@ async function decodeImageAlpha(renderer, maskObject, width, height, explicit) {
   } else {
     return null;
   }
-  const decode = renderer.pdf.resolve(mask.Decode);
-  if (decode !== undefined && (!Array.isArray(decode) || decode.length !== 2 || !decode.every(Number.isFinite))) return null;
   const stride = Math.ceil(maskWidth * bits / 8), max = 2 ** bits - 1;
   if (pixels.length < stride * maskHeight) return null;
   if (maskWidth === width && maskHeight === height && bits === 8 && !decode) return pixels.subarray(0, width * height);
@@ -3516,13 +3610,16 @@ function tokenizeContent(source, limits) {
   return tokens;
 }
 
-async function inflate(bytes, maxBytes = DEFAULT_SECURITY_LIMITS.maxDecodedStreamBytes, signal = null) {
+function flateStream(bytes, signal) {
   const Decompression = globalThis.DecompressionStream;
   if (!Decompression) {
     throw new Error("This browser does not expose DecompressionStream for FlateDecode");
   }
-  const stream = new Blob([bytes]).stream().pipeThrough(new Decompression("deflate"), { signal });
-  return readBoundedStream(stream, "Decoded Flate stream size", maxBytes, signal);
+  return new Blob([bytes]).stream().pipeThrough(new Decompression("deflate"), { signal });
+}
+
+async function inflate(bytes, maxBytes = DEFAULT_SECURITY_LIMITS.maxDecodedStreamBytes, signal = null) {
+  return readBoundedStream(flateStream(bytes, signal), "Decoded Flate stream size", maxBytes, signal);
 }
 
 async function readBoundedStream(stream, label, maxBytes, signal) {

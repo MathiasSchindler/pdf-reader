@@ -88,6 +88,76 @@ try {
   await page.waitForFunction(() => typeof window.renderPdf === "function");
 
   const tests = [
+    ["streams oversized grayscale soft masks only when every sample is provably opaque", async () => {
+      function fixture(samples, entries = "") {
+        return graphicsPdf("0 0 1 rg 0 0 100 100 re f q 100 0 0 100 0 0 cm /Im Do Q",
+          "/XObject << /Im 5 0 R >>", [
+            [5, pdfStream("/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB /SMask 6 0 R", "\xff\0\0")],
+            [6, pdfStream(`/Type /XObject /Subtype /Image /Width 8 /Height 8 /BitsPerComponent 8 /ColorSpace /DeviceGray /Filter /FlateDecode ${entries}`,
+              deflateSync(Buffer.from(samples)).toString("latin1"))],
+          ]);
+      }
+      const limits = { maxImageDimension: 4, maxDecodedStreamBytes: 128, maxOpaqueMaskProbeBytes: 64 };
+      const points = [[50, 50]];
+      for (const [samples, entries] of [
+        [Array(64).fill(255), ""],
+        [Array(64).fill(0), "/Decode [1 0]"],
+      ]) {
+        const pdf = fixture(samples, entries);
+        const result = await probe(page, pdf, points, { limits });
+        assert.deepEqual(result.pixels, [[255, 0, 0, 255]]);
+        assert.deepEqual(result.unsupported, []);
+      }
+      for (const [samples, budget] of [
+        [[...Array(63).fill(255), 128], 64],
+        [Array(63).fill(255), 64],
+        [Array(65).fill(255), 64],
+        [Array(64).fill(255), 63],
+      ]) {
+        const result = await probe(page, fixture(samples), points, { limits: { ...limits, maxOpaqueMaskProbeBytes: budget } });
+        assert.deepEqual(result.pixels, [[0, 0, 255, 255]]);
+        assert.ok(result.unsupported.includes("Do/ImageSoftMask"));
+      }
+    }],
+    ["resolves an indirect luminosity backdrop without erasing the group", async () => {
+      const pdf = graphicsPdf("0 0 1 rg 0 0 100 100 re f /GS gs 1 0 0 rg 0 0 100 100 re f",
+        "/ExtGState << /GS << /SMask << /S /Luminosity /G 5 0 R /BC 6 0 R >> >> >>", [
+          [5, pdfStream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true /CS /DeviceRGB >>",
+            "1 g 0 0 50 100 re f")],
+          [6, "[0.2 0.2 0.2]"],
+        ]);
+      const points = [[25, 50], [75, 50]];
+      const result = await probe(page, pdf, points);
+      assert.deepEqual(result.pixels, [[255, 0, 0, 255], [51, 0, 204, 255]]);
+      assert.deepEqual(result.unsupported, []);
+      assert.deepEqual(result.pixels, await probeReference(page, pdf, points));
+    }],
+    ["applies a luminosity transfer to both painted mask pixels and the backdrop", async () => {
+      const pdf = graphicsPdf("0 0 1 rg 0 0 100 100 re f /GS gs 1 0 0 rg 0 0 100 100 re f",
+        "/ExtGState << /GS << /SMask << /S /Luminosity /G 5 0 R /BC [1] /TR 6 0 R >> >> >>", [
+          [5, pdfStream("/Type /XObject /Subtype /Form /BBox [0 0 50 100] /Group << /S /Transparency /I true /CS /DeviceGray >>",
+            "0 g 0 0 50 100 re f")],
+          [6, "<< /FunctionType 2 /Domain [0 1] /Range [0 1] /C0 [0.25] /C1 [0.75] /N 1 >>"],
+        ]);
+      const points = [[25, 50], [75, 50]];
+      const result = await probe(page, pdf, points);
+      assert.deepEqual(result.unsupported, []);
+      assert.deepEqual(result.pixels, [[64, 0, 191, 255], [191, 0, 64, 255]]);
+      const reference = await probeReference(page, pdf, points);
+      assert.ok(reference.every((pixel, index) => pixel.every((value, channel) =>
+        Math.abs(value - result.pixels[index][channel]) <= 1)), JSON.stringify(reference));
+    }],
+    ["applies an alpha-mask transfer outside its bounds without using the color backdrop", async () => {
+      const pdf = graphicsPdf("0 0 1 rg 0 0 100 100 re f /GS gs 1 0 0 rg 0 0 100 100 re f",
+        "/ExtGState << /GS << /SMask << /S /Alpha /G 5 0 R /BC [1] /TR 6 0 R >> >> >>", [
+          [5, pdfStream("/Type /XObject /Subtype /Form /BBox [0 0 50 100] /Group << /S /Transparency /I true /CS /DeviceGray >>",
+            "0 g 0 0 50 100 re f")],
+          [6, "<< /FunctionType 2 /Domain [0 1] /Range [0 1] /C0 [0.25] /C1 [0.75] /N 1 >>"],
+        ]);
+      const result = await probe(page, pdf, [[25, 50], [75, 50]]);
+      assert.deepEqual(result.pixels, [[191, 0, 64, 255], [64, 0, 191, 255]]);
+      assert.deepEqual(result.unsupported, []);
+    }],
     ["resamples explicit stencil masks with PDF polarity and matches PDF.js", async () => {
       for (const [decode, expected] of [
         ["", [[255, 0, 0, 255], [0, 0, 255, 255]]],
