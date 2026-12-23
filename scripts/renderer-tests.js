@@ -88,6 +88,121 @@ try {
   await page.waitForFunction(() => typeof window.renderPdf === "function");
 
   const tests = [
+    ["paints colored and stencil Type 3 glyph procedures with their PDF advances", async () => {
+      const pdf = graphicsPdf("0 0 1 rg BT /Glyph 20 Tf 10 20 Td (AB) Tj 3 Tr (A) Tj 0 Tr (B) Tj ET",
+        "/Font << /Glyph 5 0 R >>", [
+          [5, "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] /FontMatrix [0.01 0 0 0.01 0 0] /FirstChar 65 /LastChar 66 /Widths [100 100] /Encoding 6 0 R /CharProcs << /Red 7 0 R /Stencil 8 0 R >> >>"],
+          [6, "<< /Differences [65 /Red /Stencil] >>"],
+          [7, pdfStream("", "100 0 d0 1 0 0 rg 0 0 60 100 re f")],
+          [8, pdfStream("", "100 0 0 0 60 100 d1 1 0 0 rg 0 0 100 100 re f")],
+        ]);
+      const result = await probe(page, pdf, [[15, 70], [35, 70], [45, 70], [55, 70], [75, 70]]);
+      assert.deepEqual(result.pixels, [
+        [255, 0, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255], [255, 255, 255, 255], [0, 0, 255, 255],
+      ]);
+      assert.deepEqual(result.unsupported, []);
+    }],
+    ["skips a malformed Type 3 glyph program without losing following glyphs", async () => {
+      const pdf = graphicsPdf("0 1 0 rg BT /Glyph 20 Tf 10 20 Td (AB) Tj ET",
+        "/Font << /Glyph 5 0 R >>", [
+          [5, "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] /FontMatrix [0.01 0 0 0.01 0 0] /FirstChar 65 /LastChar 66 /Widths [100 100] /Encoding << /Differences [65 /Bad /Good] >> /CharProcs << /Bad 6 0 R /Good 7 0 R >> >>"],
+          [6, pdfStream("", "100 0 d0 BI /W 1 /H 1 /BPC 8 /CS /RGB /F /Fl ID x")],
+          [7, pdfStream("", "100 0 0 0 60 100 d1 0 0 60 100 re f")],
+        ]);
+      const result = await probe(page, pdf, [[15, 70], [35, 70]]);
+      assert.deepEqual(result.pixels, [[255, 255, 255, 255], [0, 255, 0, 255]]);
+      assert.deepEqual(result.unsupported, ["Tf/Type3GlyphDecode"]);
+    }],
+    ["rasterizes a bounded function-based shading through its affine matrix", async () => {
+      const pdf = graphicsPdf("/Sh sh", "/Shading << /Sh 5 0 R >>", [
+        [5, "<< /ShadingType 1 /ColorSpace /DeviceRGB /Matrix [60 0 0 60 20 20] /Domain [0 1 0 1] /Function 6 0 R >>"],
+        [6, pdfStream("/FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1]", "{ exch 0 }")],
+      ]);
+      const points = [[10, 10], [35, 35], [65, 65]];
+      const result = await probe(page, pdf, points);
+      assert.deepEqual(result.pixels[0], [255, 255, 255, 255]);
+      assert.ok(result.pixels[1][0] > 170 && result.pixels[1][1] < 80);
+      assert.ok(result.pixels[2][1] > 170 && result.pixels[2][0] < 80);
+      assert.deepEqual(result.unsupported, []);
+    }],
+    ["evaluates singleton sampled functions without expanding irrelevant axes", async () => {
+      const count = 16;
+      const domain = Array(count).fill("0 1").join(" ");
+      const sizes = Array(count).fill(1).join(" ");
+      const channels = Array.from({ length: count }, (_, index) => `/Ink${index}`).join(" ");
+      const pdf = graphicsPdf(`/Spot cs ${Array(count).fill(0).join(" ")} scn 0 0 100 100 re f`,
+        `/ColorSpace << /Spot [/DeviceN [${channels}] /DeviceGray 5 0 R] >>`, [
+          [5, pdfStream(`/FunctionType 0 /Domain [${domain}] /Range [0 1] /Size [${sizes}] /BitsPerSample 8`, "\x60")],
+      ]);
+      const points = [[15, 50], [85, 50]];
+      const result = await probe(page, pdf, points);
+      assert.deepEqual(result.pixels, [[96, 96, 96, 255], [96, 96, 96, 255]]);
+      assert.deepEqual(result.unsupported, []);
+    }],
+    ["uses the last stitched interval at a repeated domain endpoint", async () => {
+      const pdf = graphicsPdf("/Sh sh", "/Shading << /Sh 5 0 R >>", [
+        [5, "<< /ShadingType 2 /ColorSpace /DeviceGray /Coords [10 0 50 0] /Extend [true true] /Function 6 0 R >>"],
+        [6, "<< /FunctionType 3 /Domain [0 1] /Functions [7 0 R 8 0 R] /Bounds [1] /Encode [0 1 0 1] >>"],
+        [7, "<< /FunctionType 2 /Domain [0 1] /N 1 /C0 [0.25] /C1 [0.25] >>"],
+        [8, "<< /FunctionType 2 /Domain [0 1] /N 1 /C0 [0.75] /C1 [1] >>"],
+      ]);
+      const result = await probe(page, pdf, [[20, 50], [80, 50]]);
+      assert.deepEqual(result.pixels, [[64, 64, 64, 255], [191, 191, 191, 255]]);
+      assert.deepEqual(result.unsupported, []);
+    }],
+    ["applies a tiling-pattern matrix once rather than transforming the tile twice", async () => {
+      const pdf = graphicsPdf("/Pattern cs /Tile scn 0 0 100 100 re f", "/Pattern << /Tile 5 0 R >>", [
+        [5, pdfStream("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Matrix [1 0 0 1 5 0]",
+          "1 0 0 rg 0 0 4 10 re f")],
+      ]);
+      const points = [[1, 50], [6, 50], [9, 50], [16, 50]];
+      const result = await probe(page, pdf, points);
+      assert.deepEqual(result.pixels, [[255, 255, 255, 255], [255, 0, 0, 255], [255, 255, 255, 255], [255, 0, 0, 255]]);
+      assert.deepEqual(result.unsupported, []);
+      assert.deepEqual(result.pixels, await probeReference(page, pdf, points));
+    }],
+    ["wraps the portion of a pattern tile that extends past its repeat step", async () => {
+      const pdf = graphicsPdf("/Pattern cs /Tile scn 0 0 100 100 re f", "/Pattern << /Tile 5 0 R >>", [
+        [5, pdfStream("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 15 10] /XStep 10 /YStep 10",
+          "1 0 0 rg 11 0 3 10 re f")],
+      ]);
+      const result = await probe(page, pdf, [[2, 50], [7, 50], [12, 50], [17, 50]]);
+      assert.deepEqual(result.pixels, [[255, 0, 0, 255], [255, 255, 255, 255], [255, 0, 0, 255], [255, 255, 255, 255]]);
+      assert.deepEqual(result.unsupported, []);
+    }],
+    ["resizes an over-wide JPEG to its display footprint without lifting the source pixel budget", async () => {
+      const jpeg = Buffer.from(await page.evaluate(async () => {
+        const canvas = new OffscreenCanvas(16, 4);
+        const context = canvas.getContext("2d");
+        context.fillStyle = "red";
+        context.fillRect(0, 0, 16, 4);
+        return [...new Uint8Array(await (await canvas.convertToBlob({ type: "image/jpeg" })).arrayBuffer())];
+      }));
+      const pdf = graphicsPdf("q 4 0 0 4 0 0 cm /Im Do Q", "/XObject << /Im 5 0 R >>", [
+        [5, pdfStream("/Type /XObject /Subtype /Image /ColorSpace /DeviceRGB /Width 16 /Height 4 /BitsPerComponent 8 /Filter /DCTDecode", jpeg.toString("latin1"))],
+      ]);
+      const points = [[2, 98]];
+      const result = await probe(page, pdf, points, { limits: { maxImageDimension: 4, maxImagePixels: 64 } });
+      assert.deepEqual(result.unsupported, []);
+      assert.ok(result.pixels[0][0] > 250 && result.pixels[0][1] < 5 && result.pixels[0][2] < 5);
+      const blocked = await probe(page, pdf, points, { limits: { maxImageDimension: 4, maxImagePixels: 63 } });
+      assert.ok(blocked.unsupported.includes("Do/ImageLimit"));
+      assert.deepEqual(blocked.pixels, [[255, 255, 255, 255]]);
+    }],
+    ["uses the same DeviceN tint conversion for images and axial shadings", async () => {
+      const pdf = graphicsPdf("q 100 0 0 50 0 50 cm /Photo Do Q q 0 0 100 50 re W n /Sh sh Q",
+        "/XObject << /Photo 5 0 R >> /Shading << /Sh 7 0 R >>", [
+          [5, pdfStream("/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace [/DeviceN [/A /B /C] /DeviceRGB 6 0 R]", "\xff\0\xff")],
+          [6, pdfStream("/FunctionType 4 /Domain [0 1 0 1 0 1] /Range [0 1 0 1 0 1]", "{ pop exch 0 }")],
+          [7, "<< /ShadingType 2 /ColorSpace [/DeviceN [/A /B /C] /DeviceRGB 6 0 R] /Coords [0 0 100 0] /Extend [true true] /Function 8 0 R >>"],
+          [8, "<< /FunctionType 2 /Domain [0 1] /N 1 /C0 [1 0 1] /C1 [1 0 1] >>"],
+        ]);
+      const points = [[50, 25], [50, 75]];
+      const result = await probe(page, pdf, points);
+      assert.deepEqual(result.unsupported, []);
+      assert.deepEqual(result.pixels, [[0, 255, 0, 255], [0, 255, 0, 255]]);
+      assert.deepEqual(result.pixels, await probeReference(page, pdf, points));
+    }],
     ["streams oversized grayscale soft masks only when every sample is provably opaque", async () => {
       function fixture(samples, entries = "") {
         return graphicsPdf("0 0 1 rg 0 0 100 100 re f q 100 0 0 100 0 0 cm /Im Do Q",

@@ -19,7 +19,7 @@ async function pdfPaths(folder) {
 
 function featureStatus(feature) {
   if (feature === "operator:BX" || feature === "operator:EX") return "observed";
-  if (["shading:paint", "shading:radial", "image:inline", "transparency:soft-mask", "transparency:blend-mode", "transparency:group"].includes(feature) ||
+  if (["shading:paint", "shading:radial", "shading:function-based", "image:inline", "transparency:soft-mask", "transparency:blend-mode", "transparency:group"].includes(feature) ||
       ["image:filter:CCITTFaxDecode", "image:filter:CCF", "image:filter:JPXDecode", "image:mask:color-key"].includes(feature) ||
       feature.startsWith("image:color:ICCBased") || feature.startsWith("pattern:")) return "partial";
   if (feature === "text:clip-mode" || feature.startsWith("operator:") ||
